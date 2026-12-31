@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, MenuItem, Point, QuitMode, WindowBounds, WindowOptions, actions, prelude::*, px,
-    size,
+    App, Bounds, MenuItem, Point, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    prelude::*, px, size,
 };
 use gpui_platform::application;
 use gpui_tray::{Icon, Tray};
@@ -20,7 +20,7 @@ use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
 };
 use riot_mobile_2fa_rs::platform::window_ext::{
-    hide_window, hwnd_from_gpui_window, set_app_user_model_id, tray_flyout_origin,
+    hide_window, hwnd_from_gpui_window, set_app_user_model_id,
 };
 use riot_mobile_2fa_rs::ui::main_window::{AppCommand, MainWindow};
 use riot_mobile_2fa_rs::ui::theme::{MAIN_WIN_H, MAIN_WIN_W, load_embedded_icon_rgba};
@@ -113,19 +113,25 @@ fn main() {
             Box::leak(Box::new(tray));
         }
 
-        // Fixed-size 420x520 Tray Companion window positioned near tray (or centered fallback)
-        let bounds = if let Some((x, y)) = tray_flyout_origin(MAIN_WIN_W, MAIN_WIN_H) {
-            Bounds::new(
-                Point::new(px(x), px(y)),
-                size(px(MAIN_WIN_W), px(MAIN_WIN_H)),
-            )
+        // Fixed-size 420x520 Tray Companion window positioned in DPI-aware GPUI logical coords
+        let bounds = if let Some(display) = cx.primary_display() {
+            let db = display.bounds();
+            let margin = px(16.0);
+            let taskbar_clearance = px(56.0);
+            let x = (db.right() - px(MAIN_WIN_W) - margin).max(db.left() + margin);
+            let y = (db.bottom() - px(MAIN_WIN_H) - taskbar_clearance).max(db.top() + margin);
+            Bounds::new(Point::new(x, y), size(px(MAIN_WIN_W), px(MAIN_WIN_H)))
         } else {
             Bounds::centered(None, size(px(MAIN_WIN_W), px(MAIN_WIN_H)), cx)
         };
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_NAME.into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
             is_resizable: false,
             is_minimizable: true,
             focus: true,
