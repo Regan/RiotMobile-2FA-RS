@@ -243,6 +243,7 @@ impl Render for TextInput {
         };
 
         let focus_handle = self.focus_handle.clone();
+        let is_multiline = self.multiline;
         div()
             .id("text-input")
             .track_focus(&self.focus_handle)
@@ -251,26 +252,27 @@ impl Render for TextInput {
                 window.focus(&focus_handle, cx);
             })
             .flex()
-            .items_center()
+            .when(is_multiline, |el| el.items_start().py(px(8.0)).h(self.min_height).overflow_y_scroll())
+            .when(!is_multiline, |el| el.items_center().py(px(6.0)).min_h(self.min_height).overflow_hidden())
             .w_full()
-            .min_h(self.min_height)
+            .min_w_0()
             .px(px(10.0))
-            .py(px(6.0))
             .bg(theme::card_bg())
             .border_1()
             .border_color(border_col)
             .rounded(px(8.0))
             .cursor_text()
             .text_xs()
-            .overflow_hidden()
             .child(match display_text {
                 Some(txt) => div()
                     .w_full()
+                    .min_w_0()
                     .text_color(theme::text())
-                    .when(self.multiline, |el| el.font_family(theme::MONO_FONT))
+                    .when(is_multiline, |el| el.font_family(theme::MONO_FONT))
                     .child(txt),
                 None => div()
                     .w_full()
+                    .min_w_0()
                     .text_color(theme::muted())
                     .child(if is_focused {
                         SharedString::from("|")

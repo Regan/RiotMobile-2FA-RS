@@ -265,7 +265,7 @@ impl MainWindow {
     }
 
     pub fn has_existing_fcm_creds(&self) -> bool {
-        self.storage.has_fcm_credentials()
+        self.storage.has_fcm_credentials() && !self.accounts.is_empty()
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) {
@@ -854,9 +854,9 @@ impl MainWindow {
         match inspect_legacy_source(&path) {
             Ok(inspection) => {
                 state.plan_rows = plan_import(&self.accounts, &inspection.accounts);
-                // Safe default: only auto-check FCM migration on a fresh vault with no existing FCM creds
+                // Safe default: auto-check FCM migration only when vault has no existing accounts yet
                 state.migrate_fcm =
-                    inspection.fcm_credentials.is_some() && !self.storage.has_fcm_credentials();
+                    inspection.fcm_credentials.is_some() && !self.has_existing_fcm_creds();
                 state.inspection = Some(inspection);
                 state.legacy_error = None;
             }
@@ -1484,6 +1484,8 @@ impl Render for MainWindow {
                         .flex_none()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme::btn_primary_text())
                                 .child(format!(

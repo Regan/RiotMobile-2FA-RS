@@ -419,6 +419,8 @@ fn render_import_modal(
             div()
                 .flex()
                 .flex_col()
+                .min_w_0()
+                .w_full()
                 .gap(px(8.0))
                 // Source path + Browse buttons
                 .child(
@@ -524,9 +526,12 @@ fn render_import_modal(
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap(px(2.0))
                                     .child(
                                         div()
+                                            .w_full()
                                             .text_size(px(11.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme::text())
@@ -534,6 +539,7 @@ fn render_import_modal(
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .text_size(px(10.0))
                                             .text_color(if checked && legacy_running {
                                                 theme::warn()
@@ -542,24 +548,27 @@ fn render_import_modal(
                                             })
                                             .child(if checked && legacy_running {
                                                 "Warning: Python Riot2FA is running — close it first to avoid push socket conflict."
+                                            } else if checked {
+                                                "Adopts your Python Riot2FA push device so existing accounts keep getting push prompts."
                                             } else if win.has_existing_fcm_creds() {
                                                 "Off by default to protect your current push device. New accounts register automatically."
                                             } else {
-                                                "Recommended when switching permanently from the Python app."
+                                                "Keeps a fresh push device for this app. Imported accounts register automatically."
                                             }),
                                     ),
                             ),
                     )
                 })
-                // Footer
+                // Footer (stacked so counts & buttons never crowd inside the 420px window)
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        .gap(px(8.0))
                         .pt(px(2.0))
                         .child(
                             div()
+                                .w_full()
                                 .text_size(px(11.0))
                                 .text_color(theme::muted())
                                 .child(format!(
@@ -570,6 +579,7 @@ fn render_import_modal(
                             div()
                                 .flex()
                                 .items_center()
+                                .justify_end()
                                 .gap(px(6.0))
                                 .child(secondary_btn("imp-cancel", "Cancel", cx.listener(|this, _, _, cx| this.close_modal(cx))))
                                 .child(primary_btn(
@@ -661,6 +671,8 @@ fn render_import_modal(
         div()
             .flex()
             .flex_col()
+            .min_w_0()
+            .w_full()
             .gap(px(10.0))
             .p(px(12.0))
             .child(tab_bar)
