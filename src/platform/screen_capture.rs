@@ -31,7 +31,18 @@ pub fn capture_region_luma(x: i32, y: i32, width: i32, height: i32) -> Result<Ve
         }
 
         let old_obj = SelectObject(hdc_mem, hbm.into());
-        let blt_ok = BitBlt(hdc_mem, 0, 0, width, height, Some(hdc_screen), x, y, SRCCOPY).is_ok();
+        let blt_ok = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            width,
+            height,
+            Some(hdc_screen),
+            x,
+            y,
+            SRCCOPY,
+        )
+        .is_ok();
 
         let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
         let mut bmi = BITMAPINFO {
@@ -94,9 +105,8 @@ pub fn decode_qr_from_luma(luma: &[u8], width: usize, height: usize) -> Option<S
 }
 
 fn try_decode_rqrr(luma: &[u8], width: usize, height: usize) -> Option<String> {
-    let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
-        luma[y * width + x]
-    });
+    let mut prepared =
+        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
     for grid in prepared.detect_grids() {
         if let Ok((_meta, content)) = grid.decode() {
             if !content.trim().is_empty() {

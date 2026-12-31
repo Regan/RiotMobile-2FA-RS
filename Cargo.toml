@@ -48,6 +48,7 @@ aes-gcm = "0.10"
 data-encoding = "2.9"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
+unicode-segmentation = "1.14"
 
 # QR decoding & icon loading
 rqrr = "0.12"

@@ -4,15 +4,18 @@ use std::sync::atomic::AtomicBool;
 
 use gpui::{ClipboardItem, Context, IntoElement, Window, div, prelude::*, px};
 
-use crate::core::legacy_import::{
-    ImportAction, ImportMatchKind, ImportPlanRow, LegacySourceInspection,
-};
+use crate::core::legacy_import::{ImportPlanRow, LegacySourceInspection};
 use crate::core::models::Account;
 use crate::net::updater::UpdateInfo;
 use crate::ui::main_window::MainWindow;
-use crate::ui::scrollbar::vertical_scrollbar;
+use crate::ui::text_input::TextInput;
 use crate::ui::theme;
 use crate::version::VERSION;
+
+mod import_view;
+use import_view::render_import_modal;
+
+type ClickHandler = dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportTab {
@@ -21,8 +24,11 @@ pub enum ImportTab {
     Manual,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ImportModalState {
+    pub share_code_input: gpui::Entity<TextInput>,
+    pub manual_name_input: gpui::Entity<TextInput>,
+    pub manual_seed_input: gpui::Entity<TextInput>,
     pub tab: ImportTab,
     pub source_path: Option<PathBuf>,
     pub inspection: Option<LegacySourceInspection>,
@@ -32,7 +38,7 @@ pub struct ImportModalState {
     pub status_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QrConfirmState {
     pub account_name: String,
     pub access_token: String,
@@ -53,9 +59,9 @@ pub struct UpdateModalState {
     pub cancel_flag: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ActiveModal {
-    Import(ImportModalState),
+    Import(Box<ImportModalState>),
     Share {
         name: String,
         code: String,
@@ -135,14 +141,8 @@ pub fn render_modal_overlay(
             autostart,
             checking_update,
             registering_all_push,
-        } => render_settings_modal(
-            *autostart,
-            *checking_update,
-            *registering_all_push,
-            win,
-            cx,
-        )
-        .into_any_element(),
+        } => render_settings_modal(*autostart, *checking_update, *registering_all_push, win, cx)
+            .into_any_element(),
         ActiveModal::Update(state) => render_update_modal(state, cx).into_any_element(),
     };
 
@@ -203,515 +203,6 @@ fn modal_shell(title: impl Into<String>, cx: &mut Context<MainWindow>) -> gpui::
                         .child("✕"),
                 ),
         )
-}
-
-fn render_import_modal(
-    state: &ImportModalState,
-    win: &MainWindow,
-    cx: &mut Context<MainWindow>,
-) -> impl IntoElement {
-    let tab_btn = |id: &'static str, label: &'static str, tab: ImportTab, active: bool| {
-        div()
-            .id(id)
-            .flex_1()
-            .py(px(5.0))
-            .rounded(px(6.0))
-            .text_xs()
-            .font_weight(if active {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
-            .text_color(if active {
-                theme::btn_primary_text()
-            } else {
-                theme::muted()
-            })
-            .bg(if active {
-                theme::btn_primary_bg()
-            } else {
-                theme::title_bg()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.switch_import_tab(tab, window, cx);
-            }))
-            .child(label)
-    };
-
-    let tab_bar = div()
-        .flex()
-        .gap(px(4.0))
-        .p(px(3.0))
-        .rounded(px(8.0))
-        .bg(theme::title_bg())
-        .border_1()
-        .border_color(theme::border())
-        .child(tab_btn(
-            "imp-tab-legacy",
-            "From Riot2FA",
-            ImportTab::Legacy,
-            state.tab == ImportTab::Legacy,
-        ))
-        .child(tab_btn(
-            "imp-tab-share",
-            "Share Code",
-            ImportTab::ShareCode,
-            state.tab == ImportTab::ShareCode,
-        ))
-        .child(tab_btn(
-            "imp-tab-manual",
-            "Manual Seed",
-            ImportTab::Manual,
-            state.tab == ImportTab::Manual,
-        ));
-
-    let body = match state.tab {
-        ImportTab::Legacy => {
-            let source_label = state
-                .source_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "%APPDATA%\\Riot2FA (not found)".to_string());
-
-            let has_fcm = state
-                .inspection
-                .as_ref()
-                .and_then(|i| i.fcm_credentials.as_ref())
-                .is_some();
-            let legacy_running = state
-                .inspection
-                .as_ref()
-                .is_some_and(|i| i.legacy_app_running);
-
-            let (mut adds, mut merges, mut replaces, mut skips) = (0usize, 0usize, 0usize, 0usize);
-            for r in &state.plan_rows {
-                match r.action {
-                    ImportAction::Add | ImportAction::KeepBoth => adds += 1,
-                    ImportAction::Merge => merges += 1,
-                    ImportAction::Replace => replaces += 1,
-                    ImportAction::Skip => skips += 1,
-                }
-            }
-
-            let rows_list = if let Some(err) = &state.legacy_error {
-                div()
-                    .p(px(12.0))
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child(err.clone())
-                    .into_any_element()
-            } else if state.plan_rows.is_empty() {
-                div()
-                    .p(px(12.0))
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child("No accounts found in selected source.")
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .w_full()
-                    .max_h(px(172.0))
-                    .child(
-                        div()
-                            .id("import-diff-scroll")
-                            .track_scroll(&win.import_scroll_state.handle)
-                            .on_scroll(|_, window, _| {
-                                window.refresh();
-                            })
-                            .flex_1()
-                            .min_w_0()
-                            .max_h(px(172.0))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .children(state.plan_rows.iter().enumerate().map(|(i, row)| {
-                        let (badge_txt, badge_bg, badge_bd, badge_col) = match &row.kind {
-                            ImportMatchKind::New => (
-                                "+ Add",
-                                theme::success_bg(),
-                                theme::success_border(),
-                                theme::success(),
-                            ),
-                            ImportMatchKind::UpgradeMerge { .. } => (
-                                "↑ Merge",
-                                theme::btn_primary_bg(),
-                                theme::btn_primary_border(),
-                                theme::accent(),
-                            ),
-                            ImportMatchKind::ExactDuplicate { .. } => (
-                                "= Skip",
-                                theme::win_bg(),
-                                theme::border(),
-                                theme::muted(),
-                            ),
-                            ImportMatchKind::PuuidConflict { .. } => (
-                                "⚠ Conflict",
-                                theme::warn_bg(),
-                                theme::warn_border(),
-                                theme::warn(),
-                            ),
-                        };
-
-                        let can_cycle = ImportAction::available_for(&row.kind).len() > 1;
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .border_b_1()
-                            .border_color(theme::border())
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme::text())
-                                                    .truncate()
-                                                    .child(row.incoming.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(badge_bg)
-                                                    .border_1()
-                                                    .border_color(badge_bd)
-                                                    .text_size(px(10.0))
-                                                    .text_color(badge_col)
-                                                    .flex_none()
-                                                    .child(badge_txt),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme::muted())
-                                            .truncate()
-                                            .child(row.summary_detail()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(("imp-row-act", i))
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme::win_bg())
-                                    .border_1()
-                                    .border_color(if can_cycle {
-                                        theme::border_strong()
-                                    } else {
-                                        theme::border()
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(if can_cycle {
-                                        theme::text()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .when(can_cycle, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.border_color(theme::accent()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cycle_import_row_action(i, cx);
-                                            }))
-                                    })
-                                    .flex_none()
-                                    .child(if can_cycle {
-                                        format!("{} ▾", row.action.label())
-                                    } else {
-                                        row.action.label().to_string()
-                                    }),
-                            )
-                    }))
-                    )
-                    .child(vertical_scrollbar(
-                        "import-diff-scrollbar",
-                        &win.import_scroll_state,
-                    ))
-                    .into_any_element()
-            };
-
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .w_full()
-                .gap(px(8.0))
-                // Source path + Browse buttons
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .px(px(9.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(theme::card_bg())
-                        .border_1()
-                        .border_color(theme::border())
-                        .child(
-                            div()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(11.0))
-                                .text_color(theme::subtext())
-                                .truncate()
-                                .flex_1()
-                                .min_w_0()
-                                .child(source_label),
-                        )
-                        .child(
-                            div()
-                                .id("imp-browse-btn")
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(theme::btn_bg())
-                                .border_1()
-                                .border_color(theme::border_strong())
-                                .text_size(px(11.0))
-                                .text_color(theme::text())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::btn_hover()))
-                                .flex_none()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.browse_legacy_file(cx);
-                                }))
-                                .child("Browse…"),
-                        ),
-                )
-                // Diff table
-                .child(
-                    div()
-                        .rounded(px(8.0))
-                        .bg(theme::card_bg())
-                        .border_1()
-                        .border_color(theme::border())
-                        .overflow_hidden()
-                        .child(rows_list),
-                )
-                // Optional FCM migration checkbox
-                .when(has_fcm, |el| {
-                    let checked = state.migrate_fcm;
-                    el.child(
-                        div()
-                            .id("imp-fcm-toggle")
-                            .flex()
-                            .items_start()
-                            .gap(px(8.0))
-                            .p(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(theme::card_bg())
-                            .border_1()
-                            .border_color(if checked && legacy_running {
-                                theme::warn_border()
-                            } else {
-                                theme::border()
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_import_migrate_fcm(cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(14.0))
-                                    .h(px(14.0))
-                                    .mt(px(1.0))
-                                    .rounded(px(3.0))
-                                    .border_1()
-                                    .border_color(if checked {
-                                        theme::accent()
-                                    } else {
-                                        theme::border_strong()
-                                    })
-                                    .bg(if checked {
-                                        theme::btn_primary_bg()
-                                    } else {
-                                        theme::win_bg()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.0))
-                                    .text_color(theme::accent())
-                                    .flex_none()
-                                    .child(if checked { "✓" } else { "" }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(11.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(theme::text())
-                                            .child("Migrate push device (fcm_credentials.json)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .text_size(px(10.0))
-                                            .text_color(if checked && legacy_running {
-                                                theme::warn()
-                                            } else {
-                                                theme::muted()
-                                            })
-                                            .child(if checked && legacy_running {
-                                                "Warning: Python Riot2FA is running — close it first to avoid push socket conflict."
-                                            } else if checked {
-                                                "Adopts your Python Riot2FA push device so existing accounts keep getting push prompts."
-                                            } else if win.has_existing_fcm_creds() {
-                                                "Off by default to protect your current push device. New accounts register automatically."
-                                            } else {
-                                                "Keeps a fresh push device for this app. Imported accounts register automatically."
-                                            }),
-                                    ),
-                            ),
-                    )
-                })
-                // Footer (stacked so counts & buttons never crowd inside the 420px window)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .pt(px(2.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.0))
-                                .text_color(theme::muted())
-                                .child(format!(
-                                    "{adds} add · {merges} merge · {replaces} replace · {skips} skip"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(6.0))
-                                .child(secondary_btn("imp-cancel", "Cancel", cx.listener(|this, _, _, cx| this.close_modal(cx))))
-                                .child(primary_btn(
-                                    "imp-apply",
-                                    "Apply & Encrypt",
-                                    cx.listener(|this, _, window, cx| {
-                                        this.apply_legacy_import(window, cx);
-                                    }),
-                                )),
-                        ),
-                )
-                .into_any_element()
-        }
-        ImportTab::ShareCode => div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::subtext())
-                    .child("Paste a RIOT2FA1-... share code exported from either RiotMobile-2FA-RS or Riot2FA (Python):"),
-            )
-            .child(win.share_code_input.clone())
-            .when_some(state.status_error.clone(), |el, err| {
-                el.child(div().text_xs().text_color(theme::danger()).child(err))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .child(secondary_btn(
-                        "imp-share-cancel",
-                        "Cancel",
-                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
-                    ))
-                    .child(primary_btn(
-                        "imp-share-go",
-                        "Import Share Code",
-                        cx.listener(|this, _, window, cx| this.submit_share_code_import(window, cx)),
-                    )),
-            )
-            .into_any_element(),
-        ImportTab::Manual => div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::subtext())
-                    .child("Account name (e.g. GameName#TAG):"),
-            )
-            .child(win.manual_name_input.clone())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::subtext())
-                    .child("Base32 TOTP seed or otpauth:// URL:"),
-            )
-            .child(win.manual_seed_input.clone())
-            .when_some(state.status_error.clone(), |el, err| {
-                el.child(div().text_xs().text_color(theme::danger()).child(err))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .pt(px(4.0))
-                    .child(secondary_btn(
-                        "imp-man-cancel",
-                        "Cancel",
-                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
-                    ))
-                    .child(primary_btn(
-                        "imp-man-go",
-                        "Save Account",
-                        cx.listener(|this, _, _, cx| this.submit_manual_seed_import(cx)),
-                    )),
-            )
-            .into_any_element(),
-    };
-
-    modal_shell("IMPORT ACCOUNTS", cx).child(
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .w_full()
-            .gap(px(10.0))
-            .p(px(12.0))
-            .child(tab_bar)
-            .child(body),
-    )
 }
 
 fn render_share_modal(
@@ -829,11 +320,7 @@ fn render_view_seed_modal(
     )
 }
 
-fn render_remove_modal(
-    index: usize,
-    name: &str,
-    cx: &mut Context<MainWindow>,
-) -> impl IntoElement {
+fn render_remove_modal(index: usize, name: &str, cx: &mut Context<MainWindow>) -> impl IntoElement {
     modal_shell("REMOVE ACCOUNT", cx).child(
         div()
             .flex()
@@ -847,10 +334,9 @@ fn render_remove_modal(
                     .child(format!("Remove 2FA for \"{name}\"?")),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child("This removes the secret from your encrypted vault and cannot be undone."),
+                div().text_xs().text_color(theme::muted()).child(
+                    "This removes the secret from your encrypted vault and cannot be undone.",
+                ),
             )
             .child(
                 div()
@@ -937,16 +423,11 @@ fn render_account_picker(
                             .child(label.clone())
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(secondary_btn(
-                        "qr-pick-cancel",
-                        "Cancel",
-                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
-                    )),
-            ),
+            .child(div().flex().justify_end().child(secondary_btn(
+                "qr-pick-cancel",
+                "Cancel",
+                cx.listener(|this, _, _, cx| this.close_modal(cx)),
+            ))),
     )
 }
 
@@ -1001,7 +482,11 @@ fn render_qr_confirm(state: &QrConfirmState, cx: &mut Context<MainWindow>) -> im
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(div().text_color(theme::text()).child(state.location_text.clone()))
+                                    .child(
+                                        div()
+                                            .text_color(theme::text())
+                                            .child(state.location_text.clone()),
+                                    )
                                     .when_some(maps_url, |el, url| {
                                         el.child(
                                             div()
@@ -1118,7 +603,9 @@ fn render_error_modal(
                             "err-copy",
                             if copied { "Copied ✓" } else { "Copy details" },
                             cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(details_copy.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    details_copy.clone(),
+                                ));
                                 this.mark_modal_copied(cx);
                             }),
                         )
@@ -1170,16 +657,11 @@ fn render_notice_modal(
                     })
                     .child(message.to_string()),
             )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(primary_btn(
-                        "notice-ok",
-                        "OK",
-                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
-                    )),
-            ),
+            .child(div().flex().justify_end().child(primary_btn(
+                "notice-ok",
+                "OK",
+                cx.listener(|this, _, _, cx| this.close_modal(cx)),
+            ))),
     )
 }
 
@@ -1194,7 +676,7 @@ fn render_settings_modal(
                         checked: bool,
                         title: &'static str,
                         subtitle: &'static str,
-                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+                        on_click: Box<ClickHandler>| {
         div()
             .id(id)
             .flex()
@@ -1410,12 +892,10 @@ fn render_update_modal(state: &UpdateModalState, cx: &mut Context<MainWindow>) -
             .flex_col()
             .gap(px(10.0))
             .p(px(14.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::subtext())
-                    .child(format!("Installed: v{VERSION} → Latest: v{}", state.info.version)),
-            )
+            .child(div().text_xs().text_color(theme::subtext()).child(format!(
+                "Installed: v{VERSION} → Latest: v{}",
+                state.info.version
+            )))
             .child(
                 div()
                     .id("upd-notes-scroll")
@@ -1436,24 +916,21 @@ fn render_update_modal(state: &UpdateModalState, cx: &mut Context<MainWindow>) -
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::accent())
-                                .child(if state.total_bytes > 0 {
-                                    format!(
-                                        "Downloading… {:.1} / {:.1} MB ({:.0}%)",
-                                        state.done_bytes as f64 / 1_048_576.0,
-                                        state.total_bytes as f64 / 1_048_576.0,
-                                        pct
-                                    )
-                                } else {
-                                    format!(
-                                        "Downloading… {:.1} MB",
-                                        state.done_bytes as f64 / 1_048_576.0
-                                    )
-                                }),
-                        )
+                        .child(div().text_xs().text_color(theme::accent()).child(
+                            if state.total_bytes > 0 {
+                                format!(
+                                    "Downloading… {:.1} / {:.1} MB ({:.0}%)",
+                                    state.done_bytes as f64 / 1_048_576.0,
+                                    state.total_bytes as f64 / 1_048_576.0,
+                                    pct
+                                )
+                            } else {
+                                format!(
+                                    "Downloading… {:.1} MB",
+                                    state.done_bytes as f64 / 1_048_576.0
+                                )
+                            },
+                        ))
                         .child(
                             div()
                                 .w_full()
@@ -1484,11 +961,29 @@ fn render_update_modal(state: &UpdateModalState, cx: &mut Context<MainWindow>) -
                         el.child(primary_btn(
                             "upd-now",
                             "Update now",
-                            cx.listener(|this, _, window, cx| this.begin_update_download(window, cx)),
+                            cx.listener(|this, _, window, cx| {
+                                this.begin_update_download(window, cx)
+                            }),
                         ))
                     }),
             ),
     )
+}
+
+fn button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .border_1()
+        .text_xs()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
 }
 
 pub fn primary_btn(
@@ -1496,21 +991,13 @@ pub fn primary_btn(
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
+    button(id, label, on_click)
         .px(px(14.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
         .bg(theme::btn_primary_bg())
-        .border_1()
         .border_color(theme::btn_primary_border())
-        .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(theme::btn_primary_text())
-        .cursor_pointer()
         .hover(|s| s.bg(theme::btn_primary_hover()))
-        .on_click(on_click)
-        .child(label)
 }
 
 pub fn secondary_btn(
@@ -1518,21 +1005,13 @@ pub fn secondary_btn(
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
+    button(id, label, on_click)
         .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
         .bg(theme::btn_bg())
-        .border_1()
         .border_color(theme::border_strong())
-        .text_xs()
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(theme::text())
-        .cursor_pointer()
         .hover(|s| s.bg(theme::btn_hover()))
-        .on_click(on_click)
-        .child(label)
 }
 
 pub fn build_qr_account_choices(accounts: &[Account]) -> Vec<(usize, String)> {

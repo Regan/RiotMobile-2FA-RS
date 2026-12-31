@@ -47,11 +47,7 @@ impl FcmServiceHandle {
         let (reload_tx, reload_rx) = tokio::sync::mpsc::unbounded_channel();
 
         runtime.spawn(supervisor_loop(
-            storage,
-            event_tx,
-            token_tx,
-            stop_rx,
-            reload_rx,
+            storage, event_tx, token_tx, stop_rx, reload_rx,
         ));
 
         Self {
@@ -109,7 +105,9 @@ async fn supervisor_loop(
         if *stop_rx.borrow() {
             break;
         }
-        let _ = event_tx.send(FcmEvent::StatusChanged(FcmStatus::Connecting)).await;
+        let _ = event_tx
+            .send(FcmEvent::StatusChanged(FcmStatus::Connecting))
+            .await;
 
         let stored_creds = storage.load_fcm_credentials().ok().flatten();
         let mut creds_opt = None;
@@ -120,8 +118,8 @@ async fn supervisor_loop(
             match checkin_or_register(stored_creds.clone()).await {
                 Ok((creds, newly_registered)) => {
                     if newly_registered {
-                        if let Err(e) = storage.save_fcm_credentials(&creds) {
-                            tracing::error!("Failed to save encrypted FCM credentials: {e}");
+                        if storage.save_fcm_credentials(&creds).is_err() {
+                            tracing::error!("Failed to save encrypted FCM credentials");
                         }
                     }
                     let token = creds.fcm_token().to_string();
@@ -131,10 +129,10 @@ async fn supervisor_loop(
                     creds_opt = Some(creds);
                     break;
                 }
-                Err(e) => {
+                Err(_) => {
                     let wait = (1u64 << attempt).min(30);
                     tracing::warn!(
-                        "FCM checkin_or_register attempt {}/5 failed: {e}; retrying in {wait}s",
+                        "FCM checkin_or_register attempt {}/5 failed, retrying in {wait}s",
                         attempt + 1
                     );
                     tokio::select! {
@@ -148,7 +146,9 @@ async fn supervisor_loop(
         }
 
         let Some(creds) = creds_opt else {
-            let _ = event_tx.send(FcmEvent::StatusChanged(FcmStatus::Offline)).await;
+            let _ = event_tx
+                .send(FcmEvent::StatusChanged(FcmStatus::Offline))
+                .await;
             tracing::error!("FCM registration failed after 5 attempts; retrying in 60s");
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
@@ -206,8 +206,8 @@ async fn supervisor_loop(
             loop {
                 tokio::select! {
                     res = &mut session_fut => {
-                        if let Err(e) = res {
-                            tracing::warn!("MCS session ended: {e}");
+                        if res.is_err() {
+                            tracing::warn!("MCS session ended with an error");
                         }
                         break;
                     }

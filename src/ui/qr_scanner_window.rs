@@ -76,9 +76,7 @@ impl QrScannerWindow {
                 .await;
 
             while !stop_worker.load(Ordering::Relaxed) {
-                let scale = cx
-                    .update(|window, _| window.scale_factor())
-                    .unwrap_or(1.0);
+                let scale = cx.update(|window, _| window.scale_factor()).unwrap_or(1.0);
 
                 let maybe_decoded = if let Some(raw) = hwnd_raw {
                     let stop_inner = stop_worker.clone();

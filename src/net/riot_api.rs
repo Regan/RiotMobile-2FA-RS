@@ -4,7 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, USER_AGENT,
+};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -58,14 +60,24 @@ impl RiotApiClient {
         let mut headers = HeaderMap::new();
         headers.insert(
             ACCEPT,
-            HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
         );
-        headers.insert("accept-language", HeaderValue::from_static("en-US,en;q=0.9"));
+        headers.insert(
+            "accept-language",
+            HeaderValue::from_static("en-US,en;q=0.9"),
+        );
         headers.insert("cache-control", HeaderValue::from_static("no-cache"));
         headers.insert(USER_AGENT, HeaderValue::from_static(BROWSER_UA));
         insert_cookie_header(&mut headers, cookies)?;
 
-        let resp = self.http.get(ACCOUNT_PAGE_URL).headers(headers).send().await?;
+        let resp = self
+            .http
+            .get(ACCOUNT_PAGE_URL)
+            .headers(headers)
+            .send()
+            .await?;
         let text = check_response_text("GET", ACCOUNT_PAGE_URL, resp).await?;
         let marker = "<meta name='csrf-token' content='";
         let rest = text
@@ -75,7 +87,9 @@ impl RiotApiClient {
                 text.split_once("<meta name=\"csrf-token\" content=\"")
                     .map(|(_, r)| r)
             })
-            .ok_or_else(|| ApiError::simple("Could not locate csrf-token meta tag on Riot account page"))?;
+            .ok_or_else(|| {
+                ApiError::simple("Could not locate csrf-token meta tag on Riot account page")
+            })?;
         let token = rest
             .split(['\'', '"'])
             .next()
@@ -90,9 +104,15 @@ impl RiotApiClient {
         csrf_token: &str,
     ) -> Result<Value> {
         let headers = riot_account_headers(cookies, csrf_token)?;
-        let resp = self.http.get(ACCOUNT_USER_URL).headers(headers).send().await?;
+        let resp = self
+            .http
+            .get(ACCOUNT_USER_URL)
+            .headers(headers)
+            .send()
+            .await?;
         let text = check_response_text("GET", ACCOUNT_USER_URL, resp).await?;
-        let json: Value = serde_json::from_str(&text).context("invalid JSON from account/v1/user")?;
+        let json: Value =
+            serde_json::from_str(&text).context("invalid JSON from account/v1/user")?;
         Ok(json)
     }
 
@@ -102,9 +122,15 @@ impl RiotApiClient {
         csrf_token: &str,
     ) -> Result<Value> {
         let headers = riot_account_headers(cookies, csrf_token)?;
-        let resp = self.http.get(MFA_FACTORS_URL).headers(headers).send().await?;
+        let resp = self
+            .http
+            .get(MFA_FACTORS_URL)
+            .headers(headers)
+            .send()
+            .await?;
         let text = check_response_text("GET", MFA_FACTORS_URL, resp).await?;
-        let json: Value = serde_json::from_str(&text).context("invalid JSON from mfa/v2/factors")?;
+        let json: Value =
+            serde_json::from_str(&text).context("invalid JSON from mfa/v2/factors")?;
         Ok(json)
     }
 
@@ -114,7 +140,12 @@ impl RiotApiClient {
         csrf_token: &str,
     ) -> Result<String> {
         let headers = riot_account_headers(cookies, csrf_token)?;
-        let resp = self.http.post(MFA_ENABLE_URL).headers(headers).send().await?;
+        let resp = self
+            .http
+            .post(MFA_ENABLE_URL)
+            .headers(headers)
+            .send()
+            .await?;
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
@@ -275,7 +306,7 @@ impl RiotApiClient {
             }
         }
         if !rotated.is_empty() {
-            tracing::debug!("mint_access_token: Riot rotated SSO cookies {:?}", rotated);
+            tracing::debug!("SSO cookies rotated");
         }
 
         let uri = data
@@ -434,7 +465,9 @@ pub fn is_email_mfa_enabled(factors: &Value) -> bool {
 pub fn is_valid_jwt(token: &str) -> bool {
     let mut parts = token.split('.');
     let Some(_) = parts.next() else { return false };
-    let Some(payload_b64) = parts.next() else { return false };
+    let Some(payload_b64) = parts.next() else {
+        return false;
+    };
     let Some(_) = parts.next() else { return false };
     if parts.next().is_some() {
         return false;
@@ -493,10 +526,7 @@ fn extract_access_token_from_uri(uri: &str) -> Option<String> {
     }
 }
 
-fn insert_cookie_header(
-    headers: &mut HeaderMap,
-    cookies: &HashMap<String, String>,
-) -> Result<()> {
+fn insert_cookie_header(headers: &mut HeaderMap, cookies: &HashMap<String, String>) -> Result<()> {
     let joined: Vec<String> = cookies
         .iter()
         .filter(|(_, v)| !v.is_empty())
@@ -510,13 +540,13 @@ fn insert_cookie_header(
     Ok(())
 }
 
-fn riot_account_headers(
-    cookies: &HashMap<String, String>,
-    csrf_token: &str,
-) -> Result<HeaderMap> {
+fn riot_account_headers(cookies: &HashMap<String, String>, csrf_token: &str) -> Result<HeaderMap> {
     let mut h = HeaderMap::new();
     h.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    h.insert("accept-language", HeaderValue::from_static("en-US,en;q=0.9"));
+    h.insert(
+        "accept-language",
+        HeaderValue::from_static("en-US,en;q=0.9"),
+    );
     h.insert("cache-control", HeaderValue::from_static("no-cache"));
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     h.insert(
@@ -541,8 +571,7 @@ fn rso_auth_headers(access_token: &str) -> Result<HeaderMap> {
     let mut h = HeaderMap::new();
     h.insert(
         AUTHORIZATION,
-        HeaderValue::from_str(&format!("Bearer {access_token}"))
-            .context("invalid bearer token")?,
+        HeaderValue::from_str(&format!("Bearer {access_token}")).context("invalid bearer token")?,
     );
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     h.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -550,11 +579,7 @@ fn rso_auth_headers(access_token: &str) -> Result<HeaderMap> {
     Ok(h)
 }
 
-async fn check_response_text(
-    method: &str,
-    url: &str,
-    resp: reqwest::Response,
-) -> Result<String> {
+async fn check_response_text(method: &str, url: &str, resp: reqwest::Response) -> Result<String> {
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = resp.text().await.unwrap_or_default();

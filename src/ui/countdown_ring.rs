@@ -43,10 +43,10 @@ pub fn countdown_ring(remaining_frac: f32, remaining_secs: u64) -> impl IntoElem
                         window.paint_path(track, track_color);
                     }
                     // Remaining fraction arc
-                    if frac > 0.01 {
-                        if let Some(arc) = build_arc_path(cx_f, cy_f, r_f, frac) {
-                            window.paint_path(arc, stroke_color);
-                        }
+                    if frac > 0.01
+                        && let Some(arc) = build_arc_path(cx_f, cy_f, r_f, frac)
+                    {
+                        window.paint_path(arc, stroke_color);
                     }
                 },
             )

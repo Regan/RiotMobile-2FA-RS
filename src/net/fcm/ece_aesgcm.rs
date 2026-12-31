@@ -263,7 +263,8 @@ mod tests {
 
         let priv_b64 = URL_SAFE_NO_PAD.encode(receiver_sk.to_pkcs8_der().unwrap().as_bytes());
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth_secret);
-        let dh_b64 = URL_SAFE_NO_PAD.encode(sender_sk.public_key().to_encoded_point(false).as_bytes());
+        let dh_b64 =
+            URL_SAFE_NO_PAD.encode(sender_sk.public_key().to_encoded_point(false).as_bytes());
         let salt_b64 = URL_SAFE_NO_PAD.encode(salt);
 
         // Test all real-world header variations (including issue #14 multi-param headers)

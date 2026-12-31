@@ -49,8 +49,14 @@ fn build_gcm_http_client() -> Result<reqwest::Client> {
 
 fn build_firebase_http_client() -> Result<reqwest::Client> {
     let mut default_headers = HeaderMap::new();
-    default_headers.insert("X-Android-Package", HeaderValue::from_static(ANDROID_PACKAGE));
-    default_headers.insert("X-Android-Cert", HeaderValue::from_static(ANDROID_CERT_SHA1));
+    default_headers.insert(
+        "X-Android-Package",
+        HeaderValue::from_static(ANDROID_PACKAGE),
+    );
+    default_headers.insert(
+        "X-Android-Cert",
+        HeaderValue::from_static(ANDROID_CERT_SHA1),
+    );
 
     reqwest::Client::builder()
         .default_headers(default_headers)
@@ -194,7 +200,7 @@ async fn gcm_check_in(
                 last_err = e.into();
             }
         }
-        tracing::warn!("GCM checkin attempt {attempt}/3 failed: {last_err}");
+        tracing::warn!("GCM checkin attempt {attempt}/3 failed");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
@@ -246,7 +252,7 @@ async fn gcm_register(
                 last_err = e.into();
             }
         }
-        tracing::warn!("GCM register attempt {attempt}/4 failed: {last_err}");
+        tracing::warn!("GCM register attempt {attempt}/4 failed");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
@@ -362,7 +368,7 @@ async fn fcm_register(
                 last_err = e.into();
             }
         }
-        tracing::warn!("FCM register attempt {attempt}/2 failed: {last_err}");
+        tracing::warn!("FCM register attempt {attempt}/2 failed");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 

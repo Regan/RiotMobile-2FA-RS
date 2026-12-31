@@ -47,12 +47,12 @@ pub fn unprotect(envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>, DpapiError> {
 }
 
 fn protect_with_entropy(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>, DpapiError> {
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plaintext.len())
             .map_err(|_| DpapiError::ProtectFailed("payload too large".into()))?,
         pbData: plaintext.as_ptr() as *mut u8,
     };
-    let mut entropy_blob = CRYPT_INTEGER_BLOB {
+    let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_bytes.len() as u32,
         pbData: entropy_bytes.as_ptr() as *mut u8,
     };
@@ -60,9 +60,9 @@ fn protect_with_entropy(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8
 
     unsafe {
         CryptProtectData(
-            &mut in_blob,
+            &in_blob,
             windows::core::PCWSTR::null(),
-            Some(&mut entropy_blob),
+            Some(&entropy_blob),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -89,12 +89,12 @@ fn unprotect_with_entropy(
     }
     let cipher = &envelope[VAULT_MAGIC.len()..];
 
-    let mut in_blob = CRYPT_INTEGER_BLOB {
+    let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(cipher.len())
             .map_err(|_| DpapiError::UnprotectFailed("ciphertext too large".into()))?,
         pbData: cipher.as_ptr() as *mut u8,
     };
-    let mut entropy_blob = CRYPT_INTEGER_BLOB {
+    let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_bytes.len() as u32,
         pbData: entropy_bytes.as_ptr() as *mut u8,
     };
@@ -102,9 +102,9 @@ fn unprotect_with_entropy(
 
     unsafe {
         CryptUnprotectData(
-            &mut in_blob,
+            &in_blob,
             Some(ptr::null_mut()),
-            Some(&mut entropy_blob),
+            Some(&entropy_blob),
             None,
             None,
             CRYPTPROTECT_UI_FORBIDDEN,

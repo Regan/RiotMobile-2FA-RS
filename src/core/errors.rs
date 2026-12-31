@@ -40,7 +40,12 @@ impl ApiError {
     ) -> Self {
         let hdrs = headers
             .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("<binary>").to_string()))
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    v.to_str().unwrap_or("<binary>").to_string(),
+                )
+            })
             .collect();
         let formatted_body = format_body(body_text);
         Self {

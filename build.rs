@@ -6,7 +6,10 @@ fn main() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon("assets/icon.ico");
             res.set("ProductName", "RiotMobile-2FA-RS");
-            res.set("FileDescription", "Riot Mobile 2FA Desktop Client (Rust + GPUI)");
+            res.set(
+                "FileDescription",
+                "Riot Mobile 2FA Desktop Client (Rust + GPUI)",
+            );
             let _ = res.compile();
         }
     }

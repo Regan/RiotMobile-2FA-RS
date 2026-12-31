@@ -46,8 +46,8 @@ pub fn totp_sha256(seed_b32: &str, unix_secs: u64) -> Result<String, TotpError> 
     let counter = unix_secs / PERIOD;
     let msg = counter.to_be_bytes();
 
-    let mut mac = HmacSha256::new_from_slice(&key)
-        .map_err(|e| TotpError::InvalidBase32(e.to_string()))?;
+    let mut mac =
+        HmacSha256::new_from_slice(&key).map_err(|e| TotpError::InvalidBase32(e.to_string()))?;
     mac.update(&msg);
     let digest = mac.finalize().into_bytes();
 
@@ -57,7 +57,11 @@ pub fn totp_sha256(seed_b32: &str, unix_secs: u64) -> Result<String, TotpError> 
         | ((digest[offset + 2] as u32) << 8)
         | (digest[offset + 3] as u32);
     let modulus = 10u32.pow(DIGITS);
-    Ok(format!("{:0width$}", code_int % modulus, width = DIGITS as usize))
+    Ok(format!(
+        "{:0width$}",
+        code_int % modulus,
+        width = DIGITS as usize
+    ))
 }
 
 /// Generates the current 6-digit Riot Mobile SHA-256 TOTP code.
@@ -110,7 +114,10 @@ pub fn extract_seed(input: &str) -> Option<String> {
         // Fallback query splitter matching reference auth_totp.py
         if let Some((_, query)) = s.split_once('?') {
             for kv in query.split('&') {
-                if let Some(val) = kv.strip_prefix("seed=").or_else(|| kv.strip_prefix("secret=")) {
+                if let Some(val) = kv
+                    .strip_prefix("seed=")
+                    .or_else(|| kv.strip_prefix("secret="))
+                {
                     if !val.is_empty() {
                         return Some(val.to_string());
                     }

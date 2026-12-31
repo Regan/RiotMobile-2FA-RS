@@ -4,13 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui::{
-    ClipboardItem, Context, Entity, Focusable, Render, Window, WindowControlArea, div, prelude::*,
-    px,
-};
+use gpui::{Context, Entity, Focusable, Window, prelude::*, px};
 
 use crate::core::auth_totp::{
-    decode_seed, extract_seed, format_code_spaced, get_code, normalize_seed, remaining_in_period,
+    decode_seed, extract_seed, get_code, normalize_seed, remaining_in_period,
 };
 use crate::core::errors::describe_error;
 use crate::core::legacy_import::{
@@ -18,8 +15,8 @@ use crate::core::legacy_import::{
     union_persistent_ids,
 };
 use crate::core::models::{Account, AppSettings, QrGeoInfo};
-use crate::core::share::{export_account, import_account};
-use crate::core::storage::AppStorage;
+use crate::core::share::import_account;
+use crate::core::storage::{AccountVault, AppStorage};
 use crate::net::fcm::{FcmEvent, FcmServiceHandle, FcmStatus};
 use crate::net::login_cdp::capture_riot_login;
 use crate::net::riot_api::{
@@ -29,19 +26,17 @@ use crate::net::riot_api::{
 use crate::net::updater::{check_for_update, download_update, launch_swap};
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::notifications::show_toast_notification;
-use crate::platform::window_ext::{hide_window, hwnd_from_gpui_window, show_and_focus_window};
-use crate::ui::countdown_ring::countdown_ring;
-use crate::ui::mfa_prompt_window::{
-    MfaPromptWindow, PromptFinishedEvent, format_attempted_time,
-};
+use crate::ui::mfa_prompt_window::{MfaPromptWindow, PromptFinishedEvent, format_attempted_time};
 use crate::ui::modals::{
     ActiveModal, ImportModalState, ImportTab, QrConfirmState, UpdateModalState,
-    build_qr_account_choices, render_modal_overlay,
+    build_qr_account_choices,
 };
 use crate::ui::qr_scanner_window::QrScannerWindow;
-use crate::ui::scrollbar::{ScrollbarState, vertical_scrollbar};
+use crate::ui::scrollbar::ScrollbarState;
 use crate::ui::text_input::TextInput;
-use crate::ui::theme;
+
+mod view;
+mod window_state;
 
 const PUSH_TTL_SECS: i64 = 180;
 
@@ -67,7 +62,7 @@ pub struct MainWindow {
     runtime: tokio::runtime::Handle,
     fcm: FcmServiceHandle,
 
-    accounts: Vec<Account>,
+    accounts: AccountVault,
     cached_step: u64,
     cached_codes: Vec<String>,
     remaining_frac: f32,
@@ -75,9 +70,6 @@ pub struct MainWindow {
 
     // Tray Companion interaction state
     filter_input: Entity<TextInput>,
-    pub share_code_input: Entity<TextInput>,
-    pub manual_name_input: Entity<TextInput>,
-    pub manual_seed_input: Entity<TextInput>,
     scroll_state: ScrollbarState,
     pub import_scroll_state: ScrollbarState,
     filter_query: String,
@@ -104,6 +96,7 @@ impl MainWindow {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: AppStorage,
+        accounts: AccountVault,
         api: RiotApiClient,
         runtime: tokio::runtime::Handle,
         fcm: FcmServiceHandle,
@@ -113,11 +106,19 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = storage.load_settings();
-        let accounts = storage.load_accounts().unwrap_or_else(|e| {
-            tracing::error!("Failed to load encrypted accounts vault: {e}");
-            Vec::new()
-        });
+        let (settings, modal) = match storage.load_settings() {
+            Ok(settings) => (settings, None),
+            Err(_) => (
+                AppSettings::default(),
+                Some(ActiveModal::Notice {
+                    title: "Settings unavailable".into(),
+                    message:
+                        "Using defaults for this session. The existing settings file is unchanged."
+                            .into(),
+                    is_warning: true,
+                }),
+            ),
+        };
 
         let (step, frac, secs) = remaining_in_period();
         let cached_codes = compute_codes(&accounts);
@@ -133,6 +134,12 @@ impl MainWindow {
         };
 
         let weak_self = cx.entity().downgrade();
+        let close_target = weak_self.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            close_target
+                .update(cx, |view, cx| view.hide_to_tray(window, cx))
+                .is_err()
+        });
         let filter_input = cx.new(|cx| {
             let weak = weak_self.clone();
             TextInput::new("Filter accounts…", cx).with_on_change(move |val, _win, cx| {
@@ -143,13 +150,6 @@ impl MainWindow {
                 });
             })
         });
-        let share_code_input = cx.new(|cx| {
-            TextInput::new("RIOT2FA1-...", cx).multiline(px(96.0))
-        });
-        let manual_name_input = cx.new(|cx| TextInput::new("GameName#TAG", cx));
-        let manual_seed_input =
-            cx.new(|cx| TextInput::new("JBSWY3DP... or otpauth://...", cx));
-
         let (prompt_done_tx, prompt_done_rx) = async_channel::unbounded();
 
         // 1. Live 100ms TOTP ring & toast tick loop (auto-pauses when hidden in tray!)
@@ -252,9 +252,6 @@ impl MainWindow {
             remaining_frac: frac,
             remaining_secs: secs,
             filter_input,
-            share_code_input,
-            manual_name_input,
-            manual_seed_input,
             scroll_state: ScrollbarState::new(),
             import_scroll_state: ScrollbarState::new(),
             filter_query: String::new(),
@@ -270,7 +267,7 @@ impl MainWindow {
             legacy_banner_count,
             toast_text: None,
             toast_deadline: None,
-            modal: None,
+            modal,
         }
     }
 
@@ -286,11 +283,12 @@ impl MainWindow {
             self.cached_step = step;
             self.cached_codes = compute_codes(&self.accounts);
         }
-        if let Some(deadline) = self.toast_deadline {
-            if Instant::now() >= deadline {
-                self.toast_text = None;
-                self.toast_deadline = None;
-            }
+        if self
+            .toast_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.toast_text = None;
+            self.toast_deadline = None;
         }
         cx.notify();
     }
@@ -299,48 +297,6 @@ impl MainWindow {
         self.toast_text = Some(text.into());
         self.toast_deadline = Some(Instant::now() + Duration::from_millis(2000));
         cx.notify();
-    }
-
-    fn persist_accounts(&mut self) {
-        if let Err(e) = self.storage.save_accounts(&self.accounts) {
-            tracing::error!("Failed to save encrypted vault: {e}");
-            self.modal = Some(ActiveModal::Error {
-                title: "Save failed".to_string(),
-                message: "Could not write the encrypted vault to disk.".to_string(),
-                details: describe_error(&e),
-                expanded: false,
-                copied: false,
-            });
-        }
-        self.cached_codes = compute_codes(&self.accounts);
-        if !self.accounts.is_empty() {
-            self.legacy_banner_count = None;
-        }
-    }
-
-    fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.window_visible.store(false, Ordering::Relaxed);
-        self.open_menu_seed = None;
-        if let Some(hwnd) = hwnd_from_gpui_window(window) {
-            hide_window(hwnd);
-        }
-        if !self.settings.tray_hint_shown {
-            self.settings.tray_hint_shown = true;
-            let _ = self.storage.save_settings(&self.settings);
-            show_toast_notification(
-                "RiotMobile-2FA-RS",
-                "Still running in the system tray — login approval prompts will arrive here.",
-            );
-        }
-        cx.notify();
-    }
-
-    fn restore_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.window_visible.store(true, Ordering::Relaxed);
-        if let Some(hwnd) = hwnd_from_gpui_window(window) {
-            show_and_focus_window(hwnd);
-        }
-        self.on_tick(cx);
     }
 
     fn handle_app_command(&mut self, cmd: AppCommand, window: &mut Window, cx: &mut Context<Self>) {
@@ -391,7 +347,7 @@ impl MainWindow {
                     .find(|a| a.puuid.as_deref() == Some(puuid))
                     .cloned()
                 else {
-                    tracing::warn!("Incoming push puuid={puuid} matched no stored account");
+                    tracing::warn!("Incoming push matched no stored account");
                     return;
                 };
 
@@ -411,7 +367,7 @@ impl MainWindow {
                 // Deduplicate open prompts by suuid
                 if let Some(suuid) = push.suuid.as_ref() {
                     if !self.active_prompt_suuids.insert(suuid.clone()) {
-                        tracing::debug!("Dropped duplicate push for active suuid={suuid}");
+                        tracing::debug!("Dropped duplicate push");
                         return;
                     }
                 }
@@ -517,8 +473,11 @@ impl MainWindow {
                     }) => {
                         let short_session = account.has_sso() && account.sso_expires.is_none();
                         let acct_name = account.name.clone();
-                        view.accounts.push(account);
-                        view.persist_accounts();
+                        let mut next = view.accounts.to_vec();
+                        next.push(account);
+                        if !view.persist_accounts(next, cx) {
+                            return;
+                        }
 
                         let mut msg = format!("2FA added & encrypted for {acct_name}{push_note}");
                         if let Some(w) = warn {
@@ -567,9 +526,7 @@ impl MainWindow {
         if self.qr_busy {
             return;
         }
-        if prebound_account_idx.is_none()
-            && !self.accounts.iter().any(Account::has_qr_capability)
-        {
+        if prebound_account_idx.is_none() && !self.accounts.iter().any(Account::has_qr_capability) {
             self.modal = Some(ActiveModal::Notice {
                 title: "No Usable Account".to_string(),
                 message: "QR sign-in requires an account added with Riot login (or imported with an SSO session).".to_string(),
@@ -609,7 +566,8 @@ impl MainWindow {
                     if choices.is_empty() {
                         view.modal = Some(ActiveModal::Notice {
                             title: "No Usable Account".to_string(),
-                            message: "QR sign-in needs an account with a saved Riot login session.".to_string(),
+                            message: "QR sign-in needs an account with a saved Riot login session."
+                                .to_string(),
                             is_warning: true,
                         });
                     } else {
@@ -723,13 +681,16 @@ impl MainWindow {
                     time_text,
                 })) => {
                     // Immediately persist rotated SSO cookies & refreshed access_token!
-                    if let Some(slot) = view.accounts.get_mut(account_idx) {
+                    let mut next = view.accounts.to_vec();
+                    if let Some(slot) = next.get_mut(account_idx) {
                         if let Some(new_sso) = rotated_sso {
                             slot.sso = Some(new_sso);
                         }
                         slot.access_token = Some(access_token.clone());
                         let name = slot.name.clone();
-                        view.persist_accounts();
+                        if !view.persist_accounts(next, cx) {
+                            return;
+                        }
                         view.modal = Some(ActiveModal::QrConfirm(QrConfirmState {
                             account_name: name,
                             access_token,
@@ -843,12 +804,15 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         self.open_menu_seed = None;
-        self.share_code_input.update(cx, |inp, cx| inp.clear(cx));
-        self.manual_name_input.update(cx, |inp, cx| inp.clear(cx));
-        self.manual_seed_input.update(cx, |inp, cx| inp.clear(cx));
+        let share_code_input = cx.new(|cx| TextInput::new("RIOT2FA1-...", cx).multiline(px(96.0)));
+        let manual_name_input = cx.new(|cx| TextInput::new("GameName#TAG", cx));
+        let manual_seed_input = cx.new(|cx| TextInput::new("JBSWY3DP... or otpauth://...", cx));
 
         let default_dir = default_legacy_dir();
         let mut state = ImportModalState {
+            share_code_input,
+            manual_name_input,
+            manual_seed_input,
             tab,
             source_path: default_dir.clone(),
             inspection: None,
@@ -861,10 +825,12 @@ impl MainWindow {
         if let Some(dir) = default_dir {
             self.populate_legacy_preview(&mut state, dir);
         } else {
-            state.legacy_error = Some("APPDATA path unavailable. Click Browse… to choose accounts.json.".to_string());
+            state.legacy_error = Some(
+                "APPDATA path unavailable. Click Browse… to choose accounts.json.".to_string(),
+            );
         }
 
-        self.modal = Some(ActiveModal::Import(state));
+        self.modal = Some(ActiveModal::Import(Box::new(state)));
         cx.notify();
     }
 
@@ -890,17 +856,22 @@ impl MainWindow {
         }
     }
 
-    pub fn switch_import_tab(&mut self, tab: ImportTab, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn switch_import_tab(
+        &mut self,
+        tab: ImportTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
             state.tab = tab;
             state.status_error = None;
             match tab {
                 ImportTab::ShareCode => {
-                    let fh = self.share_code_input.focus_handle(cx);
+                    let fh = state.share_code_input.focus_handle(cx);
                     window.focus(&fh, cx);
                 }
                 ImportTab::Manual => {
-                    let fh = self.manual_name_input.focus_handle(cx);
+                    let fh = state.manual_name_input.focus_handle(cx);
                     window.focus(&fh, cx);
                 }
                 ImportTab::Legacy => {}
@@ -952,14 +923,17 @@ impl MainWindow {
             return;
         };
         let (updated_accounts, summary) = apply_import_plan(&self.accounts, &state.plan_rows);
-        self.accounts = updated_accounts;
-        self.persist_accounts();
+        if !self.persist_accounts(updated_accounts, cx) {
+            return;
+        }
 
         let mut migrated_fcm = false;
         if let Some(inspection) = &state.inspection {
             if !inspection.persistent_ids.is_empty() {
-                let merged_pids =
-                    union_persistent_ids(&self.storage.load_persistent_ids(), &inspection.persistent_ids);
+                let merged_pids = union_persistent_ids(
+                    &self.storage.load_persistent_ids(),
+                    &inspection.persistent_ids,
+                );
                 let _ = self.storage.save_persistent_ids(&merged_pids);
             }
             if state.migrate_fcm {
@@ -983,7 +957,10 @@ impl MainWindow {
     }
 
     pub fn submit_share_code_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.share_code_input.read(cx).value().to_string();
+        let Some(ActiveModal::Import(state)) = &self.modal else {
+            return;
+        };
+        let raw = state.share_code_input.read(cx).value().to_string();
         match import_account(&raw) {
             Err(err) => {
                 if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
@@ -1013,10 +990,15 @@ impl MainWindow {
                 }
 
                 let (updated, summary) = apply_import_plan(&self.accounts, &plan);
-                self.accounts = updated;
-                self.persist_accounts();
+                if !self.persist_accounts(updated, cx) {
+                    return;
+                }
                 if !summary.push_refresh_indices.is_empty() {
-                    self.register_push_for_indices(summary.push_refresh_indices.clone(), window, cx);
+                    self.register_push_for_indices(
+                        summary.push_refresh_indices.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 self.modal = None;
                 self.show_toast(summary.toast_message(), cx);
@@ -1026,12 +1008,16 @@ impl MainWindow {
     }
 
     pub fn submit_manual_seed_import(&mut self, cx: &mut Context<Self>) {
-        let name_raw = self.manual_name_input.read(cx).value().trim().to_string();
-        let seed_raw = self.manual_seed_input.read(cx).value().trim().to_string();
+        let Some(ActiveModal::Import(state)) = &self.modal else {
+            return;
+        };
+        let name_raw = state.manual_name_input.read(cx).value().trim().to_string();
+        let seed_raw = state.manual_seed_input.read(cx).value().trim().to_string();
 
         let Some(extracted) = extract_seed(&seed_raw) else {
             if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
-                state.status_error = Some("Enter a Base32 TOTP secret or otpauth:// URI.".to_string());
+                state.status_error =
+                    Some("Enter a Base32 TOTP secret or otpauth:// URI.".to_string());
             }
             cx.notify();
             return;
@@ -1053,8 +1039,9 @@ impl MainWindow {
         let acct = Account::new(name, normalize_seed(&extracted));
         let plan = plan_import(&self.accounts, &[acct]);
         let (updated, summary) = apply_import_plan(&self.accounts, &plan);
-        self.accounts = updated;
-        self.persist_accounts();
+        if !self.persist_accounts(updated, cx) {
+            return;
+        }
         self.modal = None;
         self.show_toast(summary.toast_message(), cx);
         cx.notify();
@@ -1112,8 +1099,9 @@ impl MainWindow {
 
             if !results.is_empty() {
                 let _ = this.update(cx, |view, cx| {
+                    let mut next = view.accounts.to_vec();
                     for (idx, new_sso, new_tok) in results {
-                        if let Some(slot) = view.accounts.get_mut(idx) {
+                        if let Some(slot) = next.get_mut(idx) {
                             if new_sso.is_some() {
                                 slot.sso = new_sso;
                             }
@@ -1122,7 +1110,9 @@ impl MainWindow {
                             }
                         }
                     }
-                    view.persist_accounts();
+                    if !view.persist_accounts(next, cx) {
+                        return;
+                    }
                     cx.notify();
                 });
             }
@@ -1158,10 +1148,13 @@ impl MainWindow {
 
     pub fn confirm_remove_account(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.accounts.len() {
-            let removed = self.accounts.remove(index);
+            let mut next = self.accounts.to_vec();
+            let removed = next.remove(index);
+            if !self.persist_accounts(next, cx) {
+                return;
+            }
             let norm = removed.normalized_seed();
             self.pinned_code_seeds.remove(&norm);
-            self.persist_accounts();
             self.modal = None;
             self.show_toast(format!("Removed {}", removed.name), cx);
         } else {
@@ -1237,8 +1230,8 @@ impl MainWindow {
                                     rotated = true;
                                 }
                                 Ok(None) => {}
-                                Err(err) => {
-                                    tracing::warn!("mint_access_token error during push repair: {err}");
+                                Err(_) => {
+                                    tracing::warn!("Session request failed during push repair");
                                 }
                             }
                         }
@@ -1270,9 +1263,8 @@ impl MainWindow {
                     rotated_sso,
                     access_token,
                 }) => {
-                    let name = view
-                        .accounts
-                        .get_mut(account_idx)
+                    let mut next = view.accounts.to_vec();
+                    let name = next.get_mut(account_idx)
                         .map(|slot| {
                             if let Some(new_sso) = rotated_sso {
                                 slot.sso = Some(new_sso);
@@ -1281,7 +1273,9 @@ impl MainWindow {
                             slot.name.clone()
                         })
                         .unwrap_or_else(|| "account".to_string());
-                    view.persist_accounts();
+                    if !view.persist_accounts(next, cx) {
+                        return;
+                    }
                     view.show_toast(format!("Push active for {name} ✓"), cx);
                     cx.notify();
                 }
@@ -1417,15 +1411,18 @@ impl MainWindow {
 
             let _ = this.update(cx, |view, cx| match summary {
                 Ok(Ok(res)) => {
+                    let mut next = view.accounts.to_vec();
                     for (idx, new_sso, new_tok) in res.updates {
-                        if let Some(slot) = view.accounts.get_mut(idx) {
+                        if let Some(slot) = next.get_mut(idx) {
                             if let Some(sso) = new_sso {
                                 slot.sso = Some(sso);
                             }
                             slot.access_token = Some(new_tok);
                         }
                     }
-                    view.persist_accounts();
+                    if !view.persist_accounts(next, cx) {
+                        return;
+                    }
 
                     let mut lines = vec![format!(
                         "Push registered: {} account(s)",
@@ -1500,7 +1497,10 @@ impl MainWindow {
         self.login_busy = true;
         self.open_menu_seed = None;
         self.show_toast(
-            format!("Sign into {} in the browser (check \"Stay signed in\")", target.name),
+            format!(
+                "Sign into {} in the browser (check \"Stay signed in\")",
+                target.name
+            ),
             cx,
         );
 
@@ -1567,7 +1567,8 @@ impl MainWindow {
                         push_note,
                     }) => {
                         let short_session = sso_expires.is_none();
-                        if let Some(slot) = view.accounts.get_mut(account_idx) {
+                        let mut next = view.accounts.to_vec();
+                        if let Some(slot) = next.get_mut(account_idx) {
                             if Account::is_generic_name(&slot.name)
                                 && !Account::is_generic_name(&riot_id)
                             {
@@ -1580,7 +1581,9 @@ impl MainWindow {
                             slot.sso_expires = sso_expires;
                             slot.access_token = access_token;
                             let display_name = slot.name.clone();
-                            view.persist_accounts();
+                            if !view.persist_accounts(next, cx) {
+                                return;
+                            }
 
                             let mut msg = format!(
                                 "Session refreshed for {display_name} (2FA seed preserved){push_note}"
@@ -1619,10 +1622,7 @@ impl MainWindow {
                 if let Some(ActiveModal::Settings { autostart, .. }) = self.modal.as_mut() {
                     *autostart = next;
                 }
-                if let Some(tray) = cx
-                    .try_global::<GlobalTray>()
-                    .and_then(|g| g.0.clone())
-                {
+                if let Some(tray) = cx.try_global::<GlobalTray>().and_then(|g| g.0.clone()) {
                     let _ = tray.refresh_menu(cx);
                 }
                 self.show_toast(
@@ -1749,11 +1749,9 @@ impl MainWindow {
                     let exe = std::env::current_exe()?;
                     let mut last_pct: i32 = -1;
                     download_update(&info, &exe, cancel, |done, total| {
-                        let pct = if total > 0 {
-                            ((done * 100) / total) as i32
-                        } else {
-                            -1
-                        };
+                        let pct = (u128::from(done) * 100)
+                            .checked_div(u128::from(total))
+                            .map_or(-1, |pct| pct.min(100) as i32);
                         if pct != last_pct || total == 0 {
                             last_pct = pct;
                             let _ = prog_tx.try_send((done, total));
@@ -1805,858 +1803,6 @@ impl MainWindow {
         })
         .detach();
     }
-}
-
-impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (push_label, push_color) = match self.fcm_status {
-            FcmStatus::Connected => ("Push", theme::success()),
-            FcmStatus::Connecting | FcmStatus::Reconnecting => ("Syncing", theme::accent()),
-            FcmStatus::Offline => ("Offline", theme::muted()),
-        };
-
-        let q_lower = self.filter_query.trim().to_ascii_lowercase();
-        let filtered: Vec<(usize, Account, String)> = self
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                q_lower.is_empty() || a.name.to_ascii_lowercase().contains(&q_lower)
-            })
-            .map(|(i, a)| {
-                let code = self
-                    .cached_codes
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| "------".to_string());
-                (i, a.clone(), code)
-            })
-            .collect();
-
-        let rem_frac = self.remaining_frac;
-        let rem_secs = self.remaining_secs;
-        let has_filtered = !filtered.is_empty();
-        let card_elements: Vec<_> = filtered
-            .into_iter()
-            .map(|(orig_idx, acc, raw_code)| {
-                self.render_account_card(orig_idx, acc, raw_code, rem_frac, rem_secs, cx)
-                    .into_any_element()
-            })
-            .collect();
-
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme::win_bg())
-            .border_1()
-            .border_color(theme::border_strong())
-            .text_color(theme::text())
-            // Clicking anywhere outside an open card menu dismisses it
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.open_menu_seed.is_some() {
-                        this.open_menu_seed = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            // 1. Custom Frameless Draggable Titlebar (36px)
-            // Note: WindowControlArea::Drag MUST only cover the left drag strip, NOT the
-            // minimize/close buttons, otherwise Windows WM_NCHITTEST treats button clicks as drags.
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(36.0))
-                    .bg(theme::title_bg())
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .h_full()
-                            .pl(px(12.0))
-                            .items_center()
-                            .gap(px(8.0))
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(
-                                div()
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme::btn_primary_bg())
-                                    .border_1()
-                                    .border_color(theme::btn_primary_border())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(theme::accent())
-                                    .child("R"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::subtext())
-                                    .child("RIOTMOBILE-2FA-RS"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(theme::card_bg())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(push_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(push_color)
-                                            .child(push_label),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .pr(px(8.0))
-                            .gap(px(4.0))
-                            .flex_none()
-                            .child(
-                                div()
-                                    .id("title-min")
-                                    .w(px(26.0))
-                                    .h(px(24.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
-                                    .on_click(|_, window, _| {
-                                        window.minimize_window();
-                                    })
-                                    .child("—"),
-                            )
-                            .child(
-                                div()
-                                    .id("title-close")
-                                    .w(px(26.0))
-                                    .h(px(24.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::danger_bg()).text_color(theme::danger()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.hide_to_tray(window, cx);
-                                    }))
-                                    .child("✕"),
-                            ),
-                    ),
-            )
-            // 2. Pinned Quick Filter + "+ Add" Row
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(8.0))
-                    .flex_none()
-                    .child(div().flex_1().min_w_0().child(self.filter_input.clone()))
-                    .child(
-                        div()
-                            .id("btn-add-account")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(theme::btn_primary_bg())
-                            .border_1()
-                            .border_color(theme::btn_primary_border())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::btn_primary_text())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::btn_primary_hover()))
-                            .flex_none()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_add_via_login(window, cx);
-                            }))
-                            .child(if self.login_busy { "Signing in…" } else { "+ Add" }),
-                    ),
-            )
-            // Optional First-Run Python Auto-Detect Banner
-            .when_some(self.legacy_banner_count, |el, count| {
-                el.child(
-                    div()
-                        .mx(px(12.0))
-                        .mb(px(8.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(theme::btn_primary_bg())
-                        .border_1()
-                        .border_color(theme::btn_primary_border())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .flex_none()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(theme::btn_primary_text())
-                                .child(format!(
-                                    "Found {count} account(s) in Riot2FA (Python)"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id("banner-import-now")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(theme::accent())
-                                        .text_size(px(11.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::win_bg())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_import_modal(ImportTab::Legacy, window, cx);
-                                        }))
-                                        .child("Import"),
-                                )
-                                .child(
-                                    div()
-                                        .id("banner-dismiss")
-                                        .px(px(4.0))
-                                        .text_xs()
-                                        .text_color(theme::subtext())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.legacy_banner_count = None;
-                                            this.settings.legacy_import_dismissed = true;
-                                            let _ = this.storage.save_settings(&this.settings);
-                                            cx.notify();
-                                        }))
-                                        .child("✕"),
-                                ),
-                        ),
-                )
-            })
-            // 3. Vertically Scrollable Account Card Stack + Visible Slim Scrollbar
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .pl(px(12.0))
-                    .pr(px(4.0))
-                    .pb(px(10.0))
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("accounts-scroll")
-                            .track_scroll(&self.scroll_state.handle)
-                            .on_scroll(|_, window, _| {
-                                window.refresh();
-                            })
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .when(self.accounts.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .py(px(90.0))
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(theme::subtext())
-                                                .child("No accounts yet"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::muted())
-                                                .child("Click + Add to sign in, or Import below"),
-                                        ),
-                                )
-                            })
-                            .when(!self.accounts.is_empty() && !has_filtered, |el| {
-                                el.child(
-                                    div()
-                                        .py(px(80.0))
-                                        .flex()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(theme::muted())
-                                        .child("No matching accounts"),
-                                )
-                            })
-                            .children(card_elements),
-                    )
-                    .child(vertical_scrollbar(
-                        "accounts-scrollbar",
-                        &self.scroll_state,
-                    )),
-            )
-            // 4. Pinned Bottom Dock
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(44.0))
-                    .px(px(12.0))
-                    .bg(theme::title_bg())
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .flex_none()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("dock-settings")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme::btn_bg())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(theme::subtext())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_modal(cx);
-                                    }))
-                                    .child("⚙"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .child(format!("DPAPI · {}", self.accounts.len())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("dock-import")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme::btn_bg())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
-                                    .text_xs()
-                                    .text_color(theme::text())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::btn_hover()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_import_modal(ImportTab::Legacy, window, cx);
-                                    }))
-                                    .child("Import"),
-                            )
-                            .child(
-                                div()
-                                    .id("dock-qr")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme::btn_bg())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::accent())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::btn_hover()).border_color(theme::accent()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.start_qr_scan(None, window, cx);
-                                    }))
-                                    .child("▣ Scan QR"),
-                            ),
-                    ),
-            )
-            // Floating Toast Overlay
-            .when_some(self.toast_text.clone(), |el, txt| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom(px(52.0))
-                        .left_0()
-                        .right_0()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .px(px(14.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(theme::toast_bg())
-                                .border_1()
-                                .border_color(theme::toast_border())
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::toast_text())
-                                .child(txt),
-                        ),
-                )
-            })
-            // In-Window Modal Backdrop & Content
-            .when_some(self.modal.clone(), |el, modal| {
-                el.child(render_modal_overlay(&modal, self, cx))
-            })
-    }
-}
-
-impl MainWindow {
-    fn render_account_card(
-        &self,
-        orig_idx: usize,
-        acc: Account,
-        raw_code: String,
-        rem_frac: f32,
-        rem_secs: u64,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let norm_seed = acc.normalized_seed();
-        let is_pinned = self.pinned_code_seeds.contains(&norm_seed);
-        let is_hovered = self.hovered_code_seed.as_deref() == Some(norm_seed.as_str());
-        let is_revealed = is_pinned || is_hovered;
-        let menu_open = self.open_menu_seed.as_deref() == Some(norm_seed.as_str());
-
-        let has_push = acc.has_push_capability();
-        let has_qr = acc.has_qr_capability();
-        let sso_expired = acc.is_sso_known_expired();
-        let (badge_text, badge_color) = if sso_expired {
-            ("Session expired", theme::warn())
-        } else if has_push {
-            ("Push · QR", theme::success())
-        } else {
-            ("TOTP only", theme::muted())
-        };
-
-        let formatted_code = format_code_spaced(&raw_code);
-        let seed_for_hover = norm_seed.clone();
-        let seed_for_pin = norm_seed.clone();
-        let seed_for_menu = norm_seed.clone();
-        let code_for_pin_copy = raw_code.clone();
-        let code_for_copy = raw_code.clone();
-
-        let acc_for_view = acc.clone();
-        let acc_for_copy_seed = acc.clone();
-        let acc_for_share = acc.clone();
-        let name_for_remove = acc.name.clone();
-
-        div()
-            .relative()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(theme::card_bg())
-            .border_1()
-            .border_color(theme::border())
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            // Top Row: Account Name + Capability + Direct QR Button + ⋮ Menu
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .truncate()
-                                    .child(acc.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .mt(px(2.0))
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(badge_color),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(badge_color)
-                                            .child(badge_text),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .flex_none()
-                            .when(has_qr, |el| {
-                                el.child(
-                                    div()
-                                        .id(("card-qr", orig_idx))
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(6.0))
-                                        .bg(theme::btn_bg())
-                                        .border_1()
-                                        .border_color(theme::border_strong())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(theme::accent())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::btn_hover()).border_color(theme::accent()))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.start_qr_scan(Some(orig_idx), window, cx);
-                                        }))
-                                        .child("▣"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(("card-menu-btn", orig_idx))
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(theme::muted())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.open_menu_seed.as_deref()
-                                            == Some(seed_for_menu.as_str())
-                                        {
-                                            this.open_menu_seed = None;
-                                        } else {
-                                            this.open_menu_seed = Some(seed_for_menu.clone());
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child("⋮"),
-                            ),
-                    ),
-            )
-            // Bottom Row: Code Field (hover-only peek + click to pin/hide) | Copy Button + Countdown Ring
-            .child(
-                div()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id(("code-field", orig_idx))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(theme::win_bg())
-                            .border_1()
-                            .border_color(if is_pinned {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            })
-                            .cursor_pointer()
-                            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                                if *hovered {
-                                    this.hovered_code_seed = Some(seed_for_hover.clone());
-                                } else if this.hovered_code_seed.as_deref()
-                                    == Some(seed_for_hover.as_str())
-                                {
-                                    this.hovered_code_seed = None;
-                                }
-                                cx.notify();
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.pinned_code_seeds.remove(&seed_for_pin) {
-                                    this.pinned_code_seeds.insert(seed_for_pin.clone());
-                                    if code_for_pin_copy != "ERROR"
-                                        && code_for_pin_copy != "------"
-                                    {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            code_for_pin_copy.clone(),
-                                        ));
-                                        this.show_toast("Copied to clipboard", cx);
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .font_family(theme::MONO_FONT)
-                                    .text_size(px(20.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(if is_revealed {
-                                        theme::accent()
-                                    } else {
-                                        theme::muted()
-                                    })
-                                    .child(if is_revealed {
-                                        formatted_code
-                                    } else {
-                                        "••• •••".to_string()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_none()
-                            .when(is_pinned, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(theme::btn_primary_bg())
-                                        .text_size(px(10.0))
-                                        .text_color(theme::accent())
-                                        .child("Shown"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(("copy-code-btn", orig_idx))
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(theme::btn_bg())
-                                    .border_1()
-                                    .border_color(theme::border_strong())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_xs()
-                                    .text_color(theme::text())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::btn_hover()).border_color(theme::accent()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if code_for_copy != "ERROR" && code_for_copy != "------" {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code_for_copy.clone(),
-                                            ));
-                                            this.show_toast("Copied to clipboard", cx);
-                                        }
-                                    }))
-                                    .child("⧉ Copy"),
-                            )
-                            .child(countdown_ring(rem_frac, rem_secs)),
-                    ),
-            )
-            // Popover Card Action Menu (deferred so it always paints above sibling cards)
-            .when(menu_open, |el| {
-                el.child(gpui::deferred(
-                    div()
-                        .id(("card-menu-pop", orig_idx))
-                        .absolute()
-                        .right(px(10.0))
-                        .top(px(38.0))
-                        .w(px(184.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
-                        .bg(theme::title_bg())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(menu_item(
-                            ("m-rereg-push", orig_idx),
-                            "Re-register Push",
-                            theme::accent(),
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_menu_seed = None;
-                                this.reregister_push_single(orig_idx, window, cx);
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-refresh-login", orig_idx),
-                            "Refresh Session (Login)",
-                            theme::text(),
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_menu_seed = None;
-                                this.refresh_session_via_login(orig_idx, window, cx);
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
-                        .child(menu_item(
-                            ("m-view", orig_idx),
-                            "View Seed",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
-                                this.modal = Some(ActiveModal::ViewSeed {
-                                    name: acc_for_view.name.clone(),
-                                    seed: acc_for_view.seed.clone(),
-                                    copied: false,
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-copy-seed", orig_idx),
-                            "Copy Seed",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    acc_for_copy_seed.seed.clone(),
-                                ));
-                                this.show_toast("Copied Base32 seed", cx);
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-share", orig_idx),
-                            "Share Account",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
-                                match export_account(&acc_for_share) {
-                                    Ok(code) => {
-                                        this.modal = Some(ActiveModal::Share {
-                                            name: acc_for_share.name.clone(),
-                                            code,
-                                            copied: false,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        this.modal = Some(ActiveModal::Error {
-                                            title: "Share Failed".to_string(),
-                                            message: err.to_string(),
-                                            details: String::new(),
-                                            expanded: false,
-                                            copied: false,
-                                        });
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
-                        .child(menu_item(
-                            ("m-remove", orig_idx),
-                            "Remove",
-                            theme::danger(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
-                                this.modal = Some(ActiveModal::RemoveConfirm {
-                                    index: orig_idx,
-                                    name: name_for_remove.clone(),
-                                });
-                                cx.notify();
-                            }),
-                        )),
-                ))
-            })
-    }
-}
-
-fn menu_item(
-    id: (&'static str, usize),
-    label: &'static str,
-    color: gpui::Rgba,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(12.0))
-        .py(px(6.0))
-        .text_xs()
-        .text_color(color)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::card_hover()))
-        .on_click(on_click)
-        .child(label)
 }
 
 fn compute_codes(accounts: &[Account]) -> Vec<String> {
@@ -2713,23 +1859,19 @@ async fn run_session_refresh_pipeline(
     target_name: String,
     cancel: Arc<AtomicBool>,
 ) -> RefreshSessionOutcome {
-    let session = match capture_riot_login(
-        custom_browser.as_deref(),
-        cancel,
-        Duration::from_secs(600),
-    )
-    .await
-    {
-        Ok(Some(s)) => s,
-        Ok(None) => return RefreshSessionOutcome::Cancelled,
-        Err(err) => {
-            return RefreshSessionOutcome::Error {
-                title: "Session Refresh Failed".to_string(),
-                message: err.to_string(),
-                details: describe_error(&err),
-            };
-        }
-    };
+    let session =
+        match capture_riot_login(custom_browser.as_deref(), cancel, Duration::from_secs(600)).await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => return RefreshSessionOutcome::Cancelled,
+            Err(err) => {
+                return RefreshSessionOutcome::Error {
+                    title: "Session Refresh Failed".to_string(),
+                    message: err.to_string(),
+                    details: describe_error(&err),
+                };
+            }
+        };
 
     if session.cookies.is_empty() {
         return RefreshSessionOutcome::Error {
@@ -2830,23 +1972,19 @@ async fn run_riot_login_pipeline(
     custom_browser: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> LoginOutcome {
-    let session = match capture_riot_login(
-        custom_browser.as_deref(),
-        cancel,
-        Duration::from_secs(600),
-    )
-    .await
-    {
-        Ok(Some(s)) => s,
-        Ok(None) => return LoginOutcome::Cancelled,
-        Err(err) => {
-            return LoginOutcome::Error {
-                title: "Login Failed".to_string(),
-                message: err.to_string(),
-                details: describe_error(&err),
-            };
-        }
-    };
+    let session =
+        match capture_riot_login(custom_browser.as_deref(), cancel, Duration::from_secs(600)).await
+        {
+            Ok(Some(s)) => s,
+            Ok(None) => return LoginOutcome::Cancelled,
+            Err(err) => {
+                return LoginOutcome::Error {
+                    title: "Login Failed".to_string(),
+                    message: err.to_string(),
+                    details: describe_error(&err),
+                };
+            }
+        };
 
     if session.cookies.is_empty() {
         return LoginOutcome::Error {

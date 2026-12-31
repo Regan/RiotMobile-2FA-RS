@@ -38,11 +38,12 @@ fn send_toast_sync(title: &str, body: &str) -> windows::core::Result<()> {
     doc.LoadXml(&HSTRING::from(xml_str))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
 
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
-        APP_USER_MODEL_ID,
-    ))
-    .or_else(|_| {
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(POWERSHELL_AUMID))
-    })?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+            .or_else(|_| {
+                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
+                    POWERSHELL_AUMID,
+                ))
+            })?;
     notifier.Show(&toast)
 }

@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,6 +13,50 @@ pub const MAX_PERSISTENT_IDS: usize = 256;
 #[derive(Debug, Clone)]
 pub struct AppStorage {
     base_dir: PathBuf,
+}
+
+/// Only a successfully opened vault can replace the stored accounts.
+/// Expose a read-only slice so an unsuccessful edit cannot leak into a later save.
+pub struct AccountVault {
+    path: PathBuf,
+    accounts: Vec<Account>,
+}
+
+impl std::ops::Deref for AccountVault {
+    type Target = [Account];
+
+    fn deref(&self) -> &Self::Target {
+        &self.accounts
+    }
+}
+
+impl AccountVault {
+    pub fn replace(&mut self, next: Vec<Account>) -> Result<()> {
+        let json =
+            Zeroizing::new(serde_json::to_vec(&next).context("failed to serialize accounts")?);
+        let encrypted = dpapi::protect(&json).context("failed to DPAPI-encrypt accounts")?;
+        self.commit(next, &encrypted)
+    }
+
+    fn commit(&mut self, next: Vec<Account>, encrypted: &[u8]) -> Result<()> {
+        atomic_write(&self.path, encrypted)?;
+        self.accounts = next;
+        Ok(())
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        // A broken link also reports NotFound. Never silently replace it.
+        Err(err)
+            if err.kind() == ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 impl AppStorage {
@@ -63,11 +107,9 @@ impl AppStorage {
 
     pub fn load_accounts(&self) -> Result<Vec<Account>> {
         let path = self.accounts_path();
-        if !path.exists() {
+        let Some(raw) = read_optional(&path)? else {
             return Ok(Vec::new());
-        }
-        let raw = fs::read(&path)
-            .with_context(|| format!("failed to read encrypted vault {}", path.display()))?;
+        };
         let plain = dpapi::unprotect(&raw)
             .with_context(|| format!("failed to decrypt vault {}", path.display()))?;
         let accounts: Vec<Account> =
@@ -75,12 +117,11 @@ impl AppStorage {
         Ok(accounts)
     }
 
-    pub fn save_accounts(&self, accounts: &[Account]) -> Result<()> {
-        let json = Zeroizing::new(
-            serde_json::to_vec(accounts).context("failed to serialize accounts")?,
-        );
-        let encrypted = dpapi::protect(&json).context("failed to DPAPI-encrypt accounts")?;
-        atomic_write(&self.accounts_path(), &encrypted)
+    pub fn open_vault(&self) -> Result<AccountVault> {
+        Ok(AccountVault {
+            path: self.accounts_path(),
+            accounts: self.load_accounts()?,
+        })
     }
 
     pub fn load_fcm_credentials(&self) -> Result<Option<FcmCredentials>> {
@@ -88,8 +129,7 @@ impl AppStorage {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let raw = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
         let plain = dpapi::unprotect(&raw)
             .with_context(|| format!("failed to decrypt {}", path.display()))?;
         let creds: FcmCredentials =
@@ -120,17 +160,19 @@ impl AppStorage {
         atomic_write(&self.persistent_ids_path(), &json)
     }
 
-    pub fn load_settings(&self) -> AppSettings {
-        let path = self.settings_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return AppSettings::default();
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        let Some(raw) = read_optional(&self.settings_path())? else {
+            return Ok(AppSettings::default());
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_slice(&raw).context("failed to read settings.json")
     }
 
-    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        let json = serde_json::to_vec_pretty(settings).context("failed to serialize settings")?;
-        atomic_write(&self.settings_path(), &json)
+    pub fn update_settings(&self, edit: impl FnOnce(&mut AppSettings)) -> Result<AppSettings> {
+        let mut settings = self.load_settings()?;
+        edit(&mut settings);
+        let json = serde_json::to_vec_pretty(&settings).context("failed to serialize settings")?;
+        atomic_write(&self.settings_path(), &json)?;
+        Ok(settings)
     }
 }
 
@@ -199,7 +241,8 @@ mod tests {
         acct.sso = Some(HashMap::from([("ssid".into(), "secret-ssid".into())]));
         acct.sso_expires = Some(1_900_000_000);
 
-        storage.save_accounts(&[acct.clone()]).unwrap();
+        let mut vault = storage.open_vault().unwrap();
+        vault.replace(vec![acct.clone()]).unwrap();
         assert!(storage.has_accounts_vault());
 
         // Verify file on disk is NOT plaintext JSON
@@ -211,8 +254,91 @@ mod tests {
         assert_eq!(loaded, vec![acct]);
 
         // Overwrite atomically
-        storage.save_accounts(&[]).unwrap();
+        vault.replace(Vec::new()).unwrap();
         assert!(storage.load_accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_vault_is_empty_but_corruption_is_preserved() {
+        let dir = TempDir::new().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        assert!(storage.open_vault().unwrap().is_empty());
+        for raw in [b"".as_slice(), b"invalid vault"] {
+            fs::write(storage.accounts_path(), raw).unwrap();
+            assert!(storage.open_vault().is_err());
+            assert_eq!(fs::read(storage.accounts_path()).unwrap(), raw);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_vault_is_not_treated_as_a_new_installation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        fs::write(storage.accounts_path(), b"existing vault").unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(storage.accounts_path())
+            .unwrap();
+        let error = storage.open_vault().err().expect("read must fail");
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
+        drop(lock);
+        assert_eq!(
+            fs::read(storage.accounts_path()).unwrap(),
+            b"existing vault"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_removal_preserves_memory_and_disk() {
+        let dir = TempDir::new().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        let mut vault = storage.open_vault().unwrap();
+        // Test the disk commit independently of the Windows profile's DPAPI keys.
+        let original = b"original encrypted payload";
+        vault
+            .commit(vec![Account::new("Example", "dummy")], original)
+            .unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = File::options()
+            .read(true)
+            .share_mode(3)
+            .open(storage.accounts_path())
+            .unwrap();
+        let replacement = b"replacement encrypted payload";
+        assert!(vault.commit(Vec::new(), replacement).is_err());
+        assert_eq!(vault[0].name, "Example");
+        assert_eq!(fs::read(storage.accounts_path()).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(lock);
+        vault.commit(Vec::new(), replacement).unwrap();
+        assert!(vault.is_empty());
+        assert_eq!(fs::read(storage.accounts_path()).unwrap(), replacement);
+    }
+
+    #[test]
+    fn settings_updates_preserve_other_fields_and_reject_corruption() {
+        let dir = TempDir::new().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        fs::write(storage.settings_path(), br#"{"future":{"pref":42}}"#).unwrap();
+        storage
+            .update_settings(|s| s.tray_hint_shown = true)
+            .unwrap();
+        let saved = storage
+            .update_settings(|s| s.legacy_import_dismissed = true)
+            .unwrap();
+        assert!(saved.tray_hint_shown && saved.legacy_import_dismissed);
+        assert_eq!(storage.load_settings().unwrap().extra["future"]["pref"], 42);
+        fs::write(storage.settings_path(), b"{").unwrap();
+        assert!(
+            storage
+                .update_settings(|s| s.tray_hint_shown = false)
+                .is_err()
+        );
+        assert_eq!(fs::read(storage.settings_path()).unwrap(), b"{");
     }
 
     #[test]

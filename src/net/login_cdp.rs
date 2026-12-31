@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::core::HSTRING;
 
 use crate::net::riot_api::SSO_COOKIE_NAMES;
@@ -73,8 +75,14 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
         (local.as_deref(), r"Google\Chrome\Application\chrome.exe"),
         (pfx86.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
         (pf.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
-        (pf.as_deref(), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-        (local.as_deref(), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        (
+            pf.as_deref(),
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ),
+        (
+            local.as_deref(),
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        ),
     ];
 
     for (base, rel) in candidates {
@@ -140,7 +148,7 @@ pub async fn capture_riot_login(
     std::fs::create_dir_all(&temp_dir).context("failed to create temporary browser profile")?;
     let _temp_guard = TempDirGuard(temp_dir.clone());
 
-    tracing::info!("Launching normal login browser: {}", browser.display());
+    tracing::info!("Launching login browser");
     let mut child = Command::new(&browser)
         .arg(format!("--user-data-dir={}", temp_dir.display()))
         .arg("--remote-debugging-port=0")
@@ -153,8 +161,8 @@ pub async fn capture_riot_login(
         .with_context(|| format!("failed to launch browser {}", browser.display()))?;
 
     // Wait up to 15s for Chromium to write DevToolsActivePort
-    let ws_url = wait_for_devtools_ws(&temp_dir, &mut child, &cancelled, Duration::from_secs(15))
-        .await?;
+    let ws_url =
+        wait_for_devtools_ws(&temp_dir, &mut child, &cancelled, Duration::from_secs(15)).await?;
     let Some(ws_url) = ws_url else {
         let _ = child.kill().await;
         return Ok(None);
@@ -183,10 +191,11 @@ pub async fn capture_riot_login(
         }
 
         // Check if any page target is still open (browser-level only, no target attach)
-        let targets_resp = match cdp_call(&mut ws, &mut next_id, "Target.getTargets", json!({})).await {
-            Ok(v) => v,
-            Err(_) => break Ok(None),
-        };
+        let targets_resp =
+            match cdp_call(&mut ws, &mut next_id, "Target.getTargets", json!({})).await {
+                Ok(v) => v,
+                Err(_) => break Ok(None),
+            };
         let has_page = targets_resp
             .pointer("/result/targetInfos")
             .and_then(Value::as_array)
@@ -201,10 +210,11 @@ pub async fn capture_riot_login(
         }
 
         // Poll cookies directly from browser storage (never attaches to or touches the page)
-        let cookies_resp = match cdp_call(&mut ws, &mut next_id, "Storage.getCookies", json!({})).await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+        let cookies_resp =
+            match cdp_call(&mut ws, &mut next_id, "Storage.getCookies", json!({})).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
         let Some(cookies_arr) = cookies_resp
             .pointer("/result/cookies")
             .and_then(Value::as_array)
@@ -220,7 +230,11 @@ pub async fn capture_riot_login(
         {
             let sso: HashMap<String, String> = SSO_COOKIE_NAMES
                 .iter()
-                .filter_map(|&k| auth.get(k).filter(|v| !v.is_empty()).map(|v| (k.to_string(), v.clone())))
+                .filter_map(|&k| {
+                    auth.get(k)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| (k.to_string(), v.clone()))
+                })
                 .collect();
             let sso_expires = cookie_expiry(cookies_arr, "auth.riotgames.com", "ssid");
             let csrf = acc.get("a12l-csrf-prod").cloned();
@@ -277,12 +291,7 @@ async fn wait_for_devtools_ws(
     ))
 }
 
-async fn cdp_call<S>(
-    ws: &mut S,
-    next_id: &mut u64,
-    method: &str,
-    params: Value,
-) -> Result<Value>
+async fn cdp_call<S>(ws: &mut S, next_id: &mut u64, method: &str, params: Value) -> Result<Value>
 where
     S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error>

@@ -31,7 +31,11 @@ pub fn is_legacy_python_app_running() -> bool {
         .collect();
     let mutex_name = HSTRING::from(format!("Local\\Riot2FA-{sanitized}"));
     unsafe {
-        match OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, &mutex_name) {
+        match OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            &mutex_name,
+        ) {
             Ok(handle) if !handle.is_invalid() => {
                 let _ = CloseHandle(handle);
                 true
@@ -135,12 +139,16 @@ impl ImportAction {
         match kind {
             ImportMatchKind::New => &[ImportAction::Add, ImportAction::Skip],
             ImportMatchKind::ExactDuplicate { .. } => &[ImportAction::Skip],
-            ImportMatchKind::UpgradeMerge { .. } => {
-                &[ImportAction::Merge, ImportAction::Skip, ImportAction::Replace]
-            }
-            ImportMatchKind::PuuidConflict { .. } => {
-                &[ImportAction::Replace, ImportAction::Skip, ImportAction::KeepBoth]
-            }
+            ImportMatchKind::UpgradeMerge { .. } => &[
+                ImportAction::Merge,
+                ImportAction::Skip,
+                ImportAction::Replace,
+            ],
+            ImportMatchKind::PuuidConflict { .. } => &[
+                ImportAction::Replace,
+                ImportAction::Skip,
+                ImportAction::KeepBoth,
+            ],
         }
     }
 }
@@ -233,7 +241,9 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
             if reasons.is_empty() {
                 rows.push(ImportPlanRow {
                     incoming: inc.clone(),
-                    kind: ImportMatchKind::ExactDuplicate { existing_index: idx },
+                    kind: ImportMatchKind::ExactDuplicate {
+                        existing_index: idx,
+                    },
                     action: ImportAction::Skip,
                 });
             } else {
@@ -257,7 +267,9 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
             {
                 rows.push(ImportPlanRow {
                     incoming: inc.clone(),
-                    kind: ImportMatchKind::PuuidConflict { existing_index: idx },
+                    kind: ImportMatchKind::PuuidConflict {
+                        existing_index: idx,
+                    },
                     // Safe default: highlight conflict; user decides, default to Skip unless user chooses Replace
                     action: ImportAction::Skip,
                 });
@@ -445,13 +457,25 @@ mod tests {
 
         let mut plan = plan_import(&existing, &incoming);
         assert_eq!(plan.len(), 4);
-        assert!(matches!(plan[0].kind, ImportMatchKind::ExactDuplicate { existing_index: 0 }));
+        assert!(matches!(
+            plan[0].kind,
+            ImportMatchKind::ExactDuplicate { existing_index: 0 }
+        ));
         assert_eq!(plan[0].action, ImportAction::Skip);
 
-        assert!(matches!(plan[1].kind, ImportMatchKind::UpgradeMerge { existing_index: 1, .. }));
+        assert!(matches!(
+            plan[1].kind,
+            ImportMatchKind::UpgradeMerge {
+                existing_index: 1,
+                ..
+            }
+        ));
         assert_eq!(plan[1].action, ImportAction::Merge);
 
-        assert!(matches!(plan[2].kind, ImportMatchKind::PuuidConflict { existing_index: 2 }));
+        assert!(matches!(
+            plan[2].kind,
+            ImportMatchKind::PuuidConflict { existing_index: 2 }
+        ));
         // Safe default does not blindly overwrite seed
         assert_eq!(plan[2].action, ImportAction::Skip);
         // Simulate user choosing Replace on the conflict
@@ -484,11 +508,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let accts_json = r#"[{"name":"A#1","seed":"JBSWY3DP","extra_field":42}]"#;
         fs::write(dir.path().join("accounts.json"), accts_json).unwrap();
-        fs::write(
-            dir.path().join("fcm_persistent_ids.json"),
-            r#"["p1","p2"]"#,
-        )
-        .unwrap();
+        fs::write(dir.path().join("fcm_persistent_ids.json"), r#"["p1","p2"]"#).unwrap();
 
         let inspected = inspect_legacy_source(dir.path()).unwrap();
         assert_eq!(inspected.accounts.len(), 1);

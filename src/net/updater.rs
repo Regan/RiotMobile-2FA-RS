@@ -87,8 +87,8 @@ pub async fn check_for_update_at(api_url: &str, current_version: &str) -> Option
         })
     };
 
-    let chosen = find_asset(&|n| n.ends_with("-setup.exe"))
-        .or_else(|| find_asset(&|n| n.ends_with(".exe")));
+    let chosen =
+        find_asset(&|n| n.ends_with("-setup.exe")).or_else(|| find_asset(&|n| n.ends_with(".exe")));
 
     let sha256_url = chosen.as_ref().and_then(|(name, _)| {
         let target_sha = format!("{}.sha256", name.to_ascii_lowercase());
@@ -198,10 +198,8 @@ pub async fn download_update(
 
     if result.is_err() {
         let _ = fs::remove_file(&dest_path);
-        if is_installer {
-            if let Some(parent) = dest_path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+        if is_installer && let Some(parent) = dest_path.parent() {
+            let _ = fs::remove_dir(parent);
         }
     }
 
@@ -209,7 +207,13 @@ pub async fn download_update(
 }
 
 async fn fetch_expected_sha256(client: &reqwest::Client, url: &str) -> Result<String> {
-    let text = client.get(url).send().await?.error_for_status()?.text().await?;
+    let text = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
     let hex = text
         .split_whitespace()
         .next()
@@ -330,14 +334,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let exe = dir.path().join("RiotMobile-2FA-RS.exe");
         let mut last_done = 0u64;
-        let downloaded = download_update(
-            &info,
-            &exe,
-            Arc::new(AtomicBool::new(false)),
-            |done, _| last_done = done,
-        )
-        .await
-        .unwrap();
+        let downloaded =
+            download_update(&info, &exe, Arc::new(AtomicBool::new(false)), |done, _| {
+                last_done = done
+            })
+            .await
+            .unwrap();
 
         assert_eq!(fs::read(&downloaded).unwrap(), payload);
         assert_eq!(last_done, payload.len() as u64);

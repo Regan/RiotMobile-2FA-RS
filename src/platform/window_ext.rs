@@ -31,7 +31,11 @@ pub fn hwnd_from_gpui_window(window: &gpui::Window) -> Option<HWND> {
 }
 
 pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
-    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
     unsafe {
         let _ = SetWindowPos(
             hwnd,

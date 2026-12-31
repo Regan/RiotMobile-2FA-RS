@@ -131,7 +131,10 @@ impl MfaPromptWindow {
         let (Some(suuid), Some(cluster), Some(puuid)) = (
             self.push.suuid.clone(),
             self.push.cluster.clone(),
-            self.push.puuid.clone().or_else(|| self.account.puuid.clone()),
+            self.push
+                .puuid
+                .clone()
+                .or_else(|| self.account.puuid.clone()),
         ) else {
             self.status_text = Some("Missing push session metadata.".to_string());
             cx.notify();
@@ -401,7 +404,9 @@ impl Render for MfaPromptWindow {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme::danger_bg()).border_color(theme::danger()))
+                                    .hover(|s| {
+                                        s.bg(theme::danger_bg()).border_color(theme::danger())
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond(false, window, cx);
                                     }))

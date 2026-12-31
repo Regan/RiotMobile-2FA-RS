@@ -116,7 +116,11 @@ mod tests {
         assert_eq!(decoded.seed, "JBSWY3DPEHPK3PXP");
         assert_eq!(decoded.puuid.as_deref(), Some("abc-123"));
         assert_eq!(
-            decoded.sso.as_ref().and_then(|s| s.get("ssid")).map(String::as_str),
+            decoded
+                .sso
+                .as_ref()
+                .and_then(|s| s.get("ssid"))
+                .map(String::as_str),
             Some("tok-xyz")
         );
         assert_eq!(decoded.access_token.as_deref(), Some("jwt-token"));

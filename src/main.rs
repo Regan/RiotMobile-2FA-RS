@@ -16,13 +16,10 @@ use riot_mobile_2fa_rs::core::storage::AppStorage;
 use riot_mobile_2fa_rs::net::fcm::FcmServiceHandle;
 use riot_mobile_2fa_rs::net::riot_api::RiotApiClient;
 use riot_mobile_2fa_rs::platform::autostart::is_autostart_enabled;
-use riot_mobile_2fa_rs::platform::notifications::show_toast_notification;
 use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
 };
-use riot_mobile_2fa_rs::platform::window_ext::{
-    hide_window, hwnd_from_gpui_window, set_app_user_model_id,
-};
+use riot_mobile_2fa_rs::platform::window_ext::set_app_user_model_id;
 use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow};
 use riot_mobile_2fa_rs::ui::theme::{MAIN_WIN_H, MAIN_WIN_W, load_embedded_icon_rgba};
 use riot_mobile_2fa_rs::version::{APP_NAME, APP_USER_MODEL_ID};
@@ -46,13 +43,30 @@ fn main() {
     let force_debug = std::env::args().any(|a| a == "--debug");
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
     let storage = AppStorage::new_default().expect("failed to resolve %APPDATA%");
-    let debug_enabled = debug_log::init(storage.debug_log_path(), force_debug);
 
     // Single-instance Windows named mutex + Named Pipe wakeup
     let instance_key = default_instance_key();
     let Some(instance_guard) = SingleInstanceGuard::try_acquire(instance_key.clone()) else {
         let _ = activate_existing(&instance_key, Duration::from_secs(5));
         return;
+    };
+
+    let debug_enabled = debug_log::init(storage.debug_log_path(), force_debug);
+    // Refuse to start writers when the existing vault cannot be read.
+    let accounts = match storage.open_vault() {
+        Ok(vault) => vault,
+        Err(_) => {
+            tracing::error!("Account vault could not be opened. Startup cancelled.");
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Cannot open account vault")
+                .set_description(format!(
+                    "Your accounts have not been changed. Check your Windows profile and file permissions, or restore a known-good backup.\n\n{}",
+                    storage.accounts_path().display(),
+                ))
+                .show();
+            return;
+        }
     };
 
     // Compact background Tokio runtime (2 worker threads for FCM MCS, Riot API, CDP, QR, Updater)
@@ -120,6 +134,8 @@ fn main() {
 
         // Build native Windows system tray icon (`Shell_NotifyIconW`) and store in GPUI Global
         let tray_opt = build_tray(cx, debug_enabled);
+        let start_minimized = start_minimized && tray_opt.is_some();
+        window_visible.store(!start_minimized, Ordering::Relaxed);
         cx.set_global(GlobalTray(tray_opt));
 
         // Fixed-size 420x520 Tray Companion window positioned in DPI-aware GPUI logical coords
@@ -148,33 +164,11 @@ fn main() {
             ..Default::default()
         };
 
-        let vis_for_close = window_visible.clone();
-        let storage_for_close = storage_for_app.clone();
-
         cx.open_window(options, move |window, cx| {
-            // Intercept OS window close (e.g., Alt+F4 / taskbar close) -> hide to tray instead of quitting
-            let vis = vis_for_close.clone();
-            let st = storage_for_close.clone();
-            window.on_window_should_close(cx, move |window, _cx| {
-                vis.store(false, Ordering::Relaxed);
-                if let Some(hwnd) = hwnd_from_gpui_window(window) {
-                    hide_window(hwnd);
-                }
-                let mut settings = st.load_settings();
-                if !settings.tray_hint_shown {
-                    settings.tray_hint_shown = true;
-                    let _ = st.save_settings(&settings);
-                    show_toast_notification(
-                        APP_NAME,
-                        "Still running in the system tray — login approval prompts will arrive here.",
-                    );
-                }
-                false
-            });
-
             cx.new(|cx| {
                 MainWindow::new(
                     storage_for_app,
+                    accounts,
                     api,
                     rt_handle,
                     fcm_for_app,

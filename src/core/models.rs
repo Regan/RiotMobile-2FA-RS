@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::core::auth_totp::normalize_seed;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Account {
     pub name: String,
     pub seed: String,
@@ -76,7 +76,7 @@ impl Account {
 }
 
 /// Exact JSON schema compatible with Python `firebase-messaging` (`fcm_credentials.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmCredentials {
     pub gcm: FcmGcmCredentials,
     pub keys: FcmKeys,
@@ -93,7 +93,7 @@ impl FcmCredentials {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmGcmCredentials {
     pub token: String,
     pub app_id: String,
@@ -103,7 +103,7 @@ pub struct FcmGcmCredentials {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmKeys {
     pub public: String,
     pub private: String,
@@ -112,7 +112,7 @@ pub struct FcmKeys {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmSection {
     pub registration: FcmRegistration,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,7 +121,7 @@ pub struct FcmSection {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmRegistration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -132,7 +132,7 @@ pub struct FcmRegistration {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmInstallation {
     pub token: String,
     #[serde(default)]
@@ -147,7 +147,7 @@ pub struct FcmInstallation {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FcmStoredConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
@@ -159,7 +159,7 @@ pub struct FcmStoredConfig {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     #[serde(default)]
     pub tray_hint_shown: bool,
@@ -171,9 +171,12 @@ pub struct AppSettings {
     pub window_x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_y: Option<f32>,
+    /// Preserve newer settings when toggling one preference in an older build.
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MfaPushPayload {
     pub suuid: Option<String>,
     pub cluster: Option<String>,
@@ -222,7 +225,7 @@ impl MfaPushPayload {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct QrGeoInfo {
     pub lat: Option<String>,
     pub lon: Option<String>,
@@ -264,5 +267,49 @@ fn value_to_nonempty_string(v: &Value) -> Option<String> {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
+    }
+}
+
+// Do not let nested or pretty Debug output expose a field added to a model later.
+macro_rules! redacted_debug {
+    ($($model:ty),+ $(,)?) => {
+        $(
+            impl std::fmt::Debug for $model {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(concat!(stringify!($model), "([REDACTED])"))
+                }
+            }
+        )+
+    };
+}
+
+redacted_debug!(
+    Account,
+    AppSettings,
+    FcmCredentials,
+    FcmGcmCredentials,
+    FcmKeys,
+    FcmSection,
+    FcmRegistration,
+    FcmInstallation,
+    FcmStoredConfig,
+    MfaPushPayload,
+    QrGeoInfo,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_debug_redacts_even_nested_and_unknown_fields() {
+        let mut account = Account::new("private-name", "private-seed");
+        account.sso = Some(HashMap::from([("cookie".into(), "private-cookie".into())]));
+        account.access_token = Some("private-token".into());
+        account
+            .extra
+            .insert("custom".into(), Value::from("private-extra"));
+        assert_eq!(format!("{account:?}"), "Account([REDACTED])");
+        assert!(!format!("{:#?}", [account]).contains("private-"));
     }
 }

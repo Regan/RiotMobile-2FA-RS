@@ -90,10 +90,10 @@ impl SingleInstanceGuard {
                     tokio::spawn(async move {
                         let mut s = server;
                         let mut buf = [0u8; 64];
-                        if let Ok(n) = s.read(&mut buf).await {
-                            if buf[..n].windows(4).any(|w| w == b"show") {
-                                let _ = tx.send(()).await;
-                            }
+                        if let Ok(n) = s.read(&mut buf).await
+                            && buf[..n].windows(4).any(|w| w == b"show")
+                        {
+                            let _ = tx.send(()).await;
                         }
                     });
                 }
@@ -121,11 +121,11 @@ pub fn activate_existing(key: &str, timeout: Duration) -> bool {
     let pipe = pipe_name(key);
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(mut file) = OpenOptions::new().write(true).open(&pipe) {
-            if file.write_all(SHOW_MSG).is_ok() {
-                let _ = file.flush();
-                return true;
-            }
+        if let Ok(mut file) = OpenOptions::new().write(true).open(&pipe)
+            && file.write_all(SHOW_MSG).is_ok()
+        {
+            let _ = file.flush();
+            return true;
         }
         std::thread::sleep(Duration::from_millis(120));
     }

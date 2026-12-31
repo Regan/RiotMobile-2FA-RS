@@ -69,18 +69,11 @@ pub fn set_autostart_enabled(enable: bool) -> Result<()> {
             let _ = RegCloseKey(hkey);
             set_res.context("failed to write auto-start registry value")?;
         }
-        tracing::info!("Enabled Windows auto-start: {cmd}");
+        tracing::info!("Enabled Windows auto-start");
     } else {
         let mut hkey = HKEY::default();
-        let open_res = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                &subkey,
-                None,
-                KEY_SET_VALUE,
-                &mut hkey,
-            )
-        };
+        let open_res =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut hkey) };
         if open_res == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }

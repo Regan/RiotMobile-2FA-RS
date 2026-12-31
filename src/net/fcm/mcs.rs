@@ -42,13 +42,12 @@ pub enum McsOutput {
 fn build_tls_connector() -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("valid TLS protocol versions")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("valid TLS protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     TlsConnector::from(Arc::new(config))
 }
 
@@ -287,9 +286,9 @@ pub async fn run_mcs_session(
                                             on_event(McsOutput::SkippedPersistentId(p));
                                         }
                                     }
-                                    Err(err) => {
+                                    Err(_) => {
                                         tracing::warn!(
-                                            "Skipping undecryptable/malformed MCS push (persistent_id={pid:?}): {err}"
+                                            "Skipping undecryptable or malformed MCS push"
                                         );
                                         if let Some(p) = pid.clone() {
                                             on_event(McsOutput::SkippedPersistentId(p));
@@ -313,7 +312,7 @@ pub async fn run_mcs_session(
                                         last_stream_id_received: None,
                                     };
                                     write_packet(&mut stream, TAG_IQ_STANZA, &iq, false).await?;
-                                    tracing::debug!("Sent MCS SelectiveAck for {p}");
+                                    tracing::debug!("Sent MCS SelectiveAck");
                                 }
                             }
                             other => {
@@ -343,10 +342,10 @@ fn handle_data_stanza(
         return Ok(None);
     }
 
-    let crypto_key = app_data_get(stanza, "crypto-key")
-        .ok_or_else(|| anyhow!("missing crypto-key app_data"))?;
-    let encryption = app_data_get(stanza, "encryption")
-        .ok_or_else(|| anyhow!("missing encryption app_data"))?;
+    let crypto_key =
+        app_data_get(stanza, "crypto-key").ok_or_else(|| anyhow!("missing crypto-key app_data"))?;
+    let encryption =
+        app_data_get(stanza, "encryption").ok_or_else(|| anyhow!("missing encryption app_data"))?;
     let raw_data = stanza
         .raw_data
         .as_deref()
@@ -370,9 +369,6 @@ fn handle_data_stanza(
         .cloned()
         .ok_or_else(|| anyhow!("decrypted push payload is not a JSON object"))?;
 
-    tracing::debug!(
-        "Decrypted push keys: {:?}",
-        data_obj.keys().collect::<Vec<_>>()
-    );
+    tracing::debug!("Received a push message");
     Ok(Some(MfaPushPayload::from_json_map(data_obj)))
 }
