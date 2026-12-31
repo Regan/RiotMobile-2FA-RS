@@ -437,8 +437,36 @@ impl Render for MfaPromptWindow {
 pub fn format_attempted_time(attempted_at_ms: Option<i64>) -> String {
     if let Some(ms) = attempted_at_ms {
         if let Some(dt) = Local.timestamp_millis_opt(ms).single() {
-            return dt.format("%H:%M:%S").to_string();
+            return dt.format("%-I:%M:%S %p").to_string();
         }
     }
     "just now".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_attempted_time_with_am_pm() {
+        assert_eq!(format_attempted_time(None), "just now");
+
+        let morning = Local
+            .with_ymd_and_hms(2026, 12, 31, 9, 5, 7)
+            .single()
+            .unwrap();
+        assert_eq!(
+            format_attempted_time(Some(morning.timestamp_millis())),
+            "9:05:07 AM"
+        );
+
+        let evening = Local
+            .with_ymd_and_hms(2026, 12, 31, 18, 42, 1)
+            .single()
+            .unwrap();
+        assert_eq!(
+            format_attempted_time(Some(evening.timestamp_millis())),
+            "6:42:01 PM"
+        );
+    }
 }
