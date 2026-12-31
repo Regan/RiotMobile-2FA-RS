@@ -2,12 +2,11 @@
   <img src="assets/icon.png" alt="RiotMobile-2FA-RS Logo" width="88" height="88" />
   <h1>RiotMobile-2FA-RS</h1>
   <p>
-    <strong>A lightweight, fast, native Windows desktop Riot Mobile 2FA authenticator built in Rust + GPUI.</strong>
+    <strong>A Windows desktop client for Riot Mobile 2FA, written in Rust with GPUI.</strong>
   </p>
   <p>
-    A native Rust rewrite forked from
-    <a href="https://github.com/Askin242/RiotGames-Mobile-2FA-Bypass">Askin242/RiotGames-Mobile-2FA-Bypass</a>
-    with full feature parity, Windows DPAPI at-rest encryption, zero-bundle browser login, and seamless one-click migration.
+    <a href="https://github.com/Regan">Regan</a> maintains this Rust rewrite independently.
+    See the <a href="#credits">credits</a> for the original project and contributors.
   </p>
 
   <p>
