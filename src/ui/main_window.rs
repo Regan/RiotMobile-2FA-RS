@@ -134,6 +134,14 @@ impl MainWindow {
         };
 
         let weak_self = cx.entity().downgrade();
+        cx.observe_window_activation(window, |view, window, cx| {
+            if !window.is_window_active() {
+                view.scroll_state.cancel_drag();
+                view.import_scroll_state.cancel_drag();
+                cx.notify();
+            }
+        })
+        .detach();
         let close_target = weak_self.clone();
         window.on_window_should_close(cx, move |window, cx| {
             close_target

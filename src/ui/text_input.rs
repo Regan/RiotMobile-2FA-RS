@@ -6,6 +6,8 @@ use gpui::{
 use crate::ui::theme;
 
 mod buffer;
+#[cfg(test)]
+mod scroll_tests;
 use buffer::{Buffer, Direction};
 
 type InputCallback = Box<dyn Fn(&str, &mut Window, &mut gpui::App)>;
@@ -215,6 +217,8 @@ impl Render for TextInput {
                     .py(px(6.0))
                     .min_h(self.min_height)
                     .overflow_x_scroll()
+                    // A vertical wheel must not pan a single-line field sideways.
+                    .restrict_scroll_to_axis()
             })
             .w_full()
             .min_w_0()
@@ -269,8 +273,10 @@ impl Render for TextInput {
                             }
                         },
                     )
+                    // The caret paints at the text layout position. A full-size
+                    // overlay also counts as scrollable content inside the padding.
                     .absolute()
-                    .size_full(),
+                    .size(px(0.0)),
                 )
             })
     }

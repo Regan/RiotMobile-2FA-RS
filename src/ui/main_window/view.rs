@@ -467,7 +467,8 @@ impl MainWindow {
         let key = self.accounts.key(orig_idx);
         let id = key.id;
         let is_pinned = self.pinned_accounts.contains(&id);
-        let is_revealed = is_pinned || self.hovered_account == Some(id);
+        let is_revealed =
+            is_pinned || (self.hovered_account == Some(id) && !self.scroll_state.is_dragging());
         let menu_open = self.menu_account == Some(id);
 
         let has_push = acc.has_push_capability();

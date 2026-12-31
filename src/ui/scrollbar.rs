@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Point, ScrollHandle, canvas, div,
-    fill, prelude::*, px, rgb,
+    CursorStyle, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Point,
+    ScrollHandle, Window, canvas, div, fill, prelude::*, px, rgb,
 };
 
 use crate::ui::theme;
@@ -34,9 +34,18 @@ impl Thumb {
         })
     }
 
-    fn fraction_at(&self, y: f32) -> Option<f32> {
-        (self.travel > 0.0 && y.is_finite())
-            .then(|| ((y - self.height * 0.5) / self.travel).clamp(0.0, 1.0))
+    /// Preserve the point where the thumb was grabbed. Only a track click recenters it.
+    fn grip(&self, y: f32, fraction: f32) -> f32 {
+        let offset = y - fraction * self.travel;
+        if (0.0..=self.height).contains(&offset) {
+            offset
+        } else {
+            self.height * 0.5
+        }
+    }
+
+    fn fraction_at(&self, y: f32, grip: f32) -> Option<f32> {
+        (self.travel > 0.0 && y.is_finite()).then(|| ((y - grip) / self.travel).clamp(0.0, 1.0))
     }
 }
 
@@ -44,7 +53,7 @@ impl Thumb {
 #[derive(Clone)]
 pub struct ScrollbarState {
     pub handle: ScrollHandle,
-    dragging: Rc<Cell<bool>>,
+    grip: Rc<Cell<Option<f32>>>,
     hovered: Rc<Cell<bool>>,
     track_bounds: Rc<Cell<(f32, f32)>>,
 }
@@ -59,23 +68,72 @@ impl ScrollbarState {
     pub fn new() -> Self {
         Self {
             handle: ScrollHandle::new(),
-            dragging: Rc::new(Cell::new(false)),
+            grip: Rc::new(Cell::new(None)),
             hovered: Rc::new(Cell::new(false)),
             track_bounds: Rc::new(Cell::new((0.0, 0.0))),
         }
     }
 
-    fn scroll_to_mouse_y(&self, mouse_y: f32) {
+    pub(super) fn is_dragging(&self) -> bool {
+        self.grip.get().is_some()
+    }
+
+    pub(super) fn cancel_drag(&self) {
+        self.grip.set(None);
+    }
+
+    fn scroll_to_mouse_y(&self, mouse_y: f32, window: &mut Window) {
         let max_y: f32 = self.handle.max_offset().y.into();
         let (top_y, track_h) = self.track_bounds.get();
         let view_h: f32 = self.handle.bounds().size.height.into();
-        let Some(frac) = Thumb::layout(track_h, view_h, max_y)
-            .and_then(|thumb| thumb.fraction_at(mouse_y - top_y))
-        else {
+        let Some(thumb) = Thumb::layout(track_h, view_h, max_y) else {
+            self.cancel_drag();
             return;
         };
-        self.handle
-            .set_offset(Point::new(px(0.0), px(-(frac * max_y))));
+        let current = self.handle.offset();
+        let y = mouse_y - top_y;
+        let grip = self
+            .grip
+            .get()
+            .unwrap_or_else(|| thumb.grip(y, (-f32::from(current.y) / max_y).clamp(0.0, 1.0)));
+        let Some(frac) = thumb.fraction_at(y, grip) else {
+            return;
+        };
+        let started = self.grip.replace(Some(grip)).is_none();
+        let next_y = px(-(frac * max_y));
+        if current.y != next_y {
+            self.handle.set_offset(Point::new(current.x, next_y));
+        }
+        if started || current.y != next_y {
+            window.refresh();
+        }
+    }
+
+    // GPUI's element listeners only run over the track. Register on the window
+    // every frame so even a fast drag and release between two paints is handled.
+    fn listen_for_drag(&self, window: &mut Window) {
+        let moving = self.clone();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+            if !phase.capture() || !moving.is_dragging() {
+                return;
+            }
+            if ev.dragging() {
+                moving.scroll_to_mouse_y(ev.position.y.into(), window);
+                cx.stop_propagation();
+            } else {
+                // Recover if the window lost mouse capture before the button came up.
+                moving.cancel_drag();
+                window.refresh();
+            }
+        });
+        let released = self.clone();
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _| {
+            if phase.capture() && ev.button == MouseButton::Left && released.is_dragging() {
+                released.scroll_to_mouse_y(ev.position.y.into(), window);
+                released.cancel_drag();
+                window.refresh();
+            }
+        });
     }
 }
 
@@ -85,10 +143,11 @@ impl ScrollbarState {
 pub fn vertical_scrollbar(id: &'static str, state: &ScrollbarState) -> impl IntoElement {
     let max_y: f32 = state.handle.max_offset().y.into();
     let visible = max_y > 1.0;
+    if !visible {
+        state.cancel_drag();
+    }
 
     let st_down = state.clone();
-    let st_move = state.clone();
-    let st_up = state.clone();
     let st_hover = state.clone();
     let st_pre = state.clone();
     let st_paint = state.clone();
@@ -108,24 +167,8 @@ pub fn vertical_scrollbar(id: &'static str, state: &ScrollbarState) -> impl Into
                 })
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    st_down.dragging.set(true);
-                    let my: f32 = ev.position.y.into();
-                    st_down.scroll_to_mouse_y(my);
-                    window.refresh();
-                })
-                .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
-                    if ev.pressed_button == Some(MouseButton::Left) && st_move.dragging.get() {
-                        let my: f32 = ev.position.y.into();
-                        st_move.scroll_to_mouse_y(my);
-                        window.refresh();
-                    } else if ev.pressed_button.is_none() && st_move.dragging.get() {
-                        st_move.dragging.set(false);
-                        window.refresh();
-                    }
-                })
-                .on_mouse_up(MouseButton::Left, move |_, window, _| {
-                    st_up.dragging.set(false);
-                    window.refresh();
+                    st_down.cancel_drag();
+                    st_down.scroll_to_mouse_y(ev.position.y.into(), window);
                 })
                 .child(
                     canvas(
@@ -139,8 +182,16 @@ pub fn vertical_scrollbar(id: &'static str, state: &ScrollbarState) -> impl Into
                             let track_h: f32 = bounds.size.height.into();
                             let view_h: f32 = st_paint.handle.bounds().size.height.into();
                             let Some(thumb) = Thumb::layout(track_h, view_h, max_y) else {
+                                st_paint.cancel_drag();
                                 return;
                             };
+                            if thumb.travel <= 0.0 {
+                                st_paint.cancel_drag();
+                            }
+                            st_paint.listen_for_drag(window);
+                            if st_paint.is_dragging() {
+                                window.set_window_cursor_style(CursorStyle::PointingHand);
+                            }
                             let off_y: f32 = st_paint.handle.offset().y.into();
                             let frac = (-off_y / max_y).clamp(0.0, 1.0);
                             let thumb_top = frac * thumb.travel;
@@ -149,7 +200,7 @@ pub fn vertical_scrollbar(id: &'static str, state: &ScrollbarState) -> impl Into
                             window.paint_quad(fill(bounds, theme::card_bg()).corner_radii(px(3.0)));
 
                             // Visible thumb pill (brightens to cyan on hover/drag)
-                            let thumb_color = if st_paint.dragging.get() || st_paint.hovered.get() {
+                            let thumb_color = if st_paint.is_dragging() || st_paint.hovered.get() {
                                 theme::accent()
                             } else {
                                 rgb(0x4a5578)
@@ -179,7 +230,7 @@ mod tests {
         for track in [5.0, 20.0, 28.0] {
             let thumb = Thumb::layout(track, 0.0, 100.0).unwrap();
             assert_eq!(thumb.height, track);
-            assert_eq!(thumb.fraction_at(10.0), None);
+            assert_eq!(thumb.fraction_at(10.0, 0.0), None);
         }
     }
 
@@ -188,11 +239,25 @@ mod tests {
         assert!(Thumb::layout(100.0, 80.0, 0.0).is_none());
         let thumb = Thumb::layout(100.0, 80.0, 120.0).unwrap();
         assert_eq!(thumb.height, 40.0);
-        assert_eq!(thumb.fraction_at(-1.0), Some(0.0));
-        assert_eq!(thumb.fraction_at(50.0), Some(0.5));
-        assert_eq!(thumb.fraction_at(101.0), Some(1.0));
+        let grip = thumb.grip(50.0, 0.0);
+        assert_eq!(grip, 20.0);
+        assert_eq!(thumb.fraction_at(-1.0, grip), Some(0.0));
+        assert_eq!(thumb.fraction_at(50.0, grip), Some(0.5));
+        assert_eq!(thumb.fraction_at(101.0, grip), Some(1.0));
         let tiny = Thumb::layout(29.0, 20.0, 600.0).unwrap();
         assert_eq!(tiny.travel, 1.0);
-        assert_eq!(tiny.fraction_at(14.5), Some(0.5));
+        assert_eq!(tiny.fraction_at(14.5, 14.0), Some(0.5));
+    }
+
+    #[test]
+    fn dragging_from_either_edge_preserves_grip_and_subpixel_motion() {
+        let thumb = Thumb::layout(100.0, 80.0, 120.0).unwrap();
+        for y in [30.0, 31.0, 69.0, 70.0] {
+            let grip = thumb.grip(y, 0.5);
+            assert_eq!(thumb.fraction_at(y, grip), Some(0.5));
+            assert_eq!(thumb.fraction_at(y + 0.5, grip), Some(30.5 / 60.0));
+            assert_eq!(thumb.fraction_at(y - 15.0, grip), Some(0.25));
+            assert_eq!(thumb.fraction_at(y + 15.0, grip), Some(0.75));
+        }
     }
 }
