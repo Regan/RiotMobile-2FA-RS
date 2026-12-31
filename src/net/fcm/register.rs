@@ -1,0 +1,370 @@
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow};
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+use p256::SecretKey;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::pkcs8::EncodePrivateKey;
+use prost::Message;
+use rand::RngCore;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::core::models::{
+    FcmCredentials, FcmGcmCredentials, FcmInstallation, FcmKeys, FcmRegistration, FcmSection,
+    FcmStoredConfig,
+};
+use crate::net::fcm::proto::{
+    AndroidCheckinProto, AndroidCheckinRequest, AndroidCheckinResponse, CHANNEL_STABLE,
+    ChromeBuildProto, DEVICE_CHROME_BROWSER, PLATFORM_LINUX,
+};
+
+pub const FIREBASE_PROJECT_ID: &str = "leagueconnect-1f13a";
+pub const FIREBASE_APP_ID: &str = "1:595870631183:android:cdbf60becd73557e";
+pub const FIREBASE_API_KEY: &str = "AIzaSyCxhfh9jZtDD2KBUUO6d7HySuzG4xjdR4o";
+pub const FIREBASE_SENDER_ID: &str = "595870631183";
+pub const ANDROID_PACKAGE: &str = "com.riotgames.mobile.leagueconnect";
+pub const ANDROID_CERT_SHA1: &str = "BB8C141D6E2CCE36551021FB3CD05188EF4D03F2";
+
+const GCM_CHECKIN_URL: &str = "https://android.clients.google.com/checkin";
+const GCM_REGISTER_URL: &str = "https://android.clients.google.com/c2dm/register3";
+const GCM_SERVER_KEY_B64: &str =
+    "BDOU99-h67HcA6JeFXHbSNMu7e2yNNu3RzoMj8TM4W88jITfq7ZmPvIM1Iv-4_l2LxQcYwhqby2xGpWwzjfAnG4";
+const FCM_SEND_URL: &str = "https://fcm.googleapis.com/fcm/send/";
+const FCM_INSTALLATION_BASE: &str = "https://firebaseinstallations.googleapis.com/v1/";
+const FCM_REGISTRATION_BASE: &str = "https://fcmregistrations.googleapis.com/v1/";
+const AUTH_VERSION: &str = "FIS_v2";
+const SDK_VERSION: &str = "w:0.6.6";
+pub const CHROME_VERSION: &str = "94.0.4606.51";
+
+fn build_gcm_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .context("failed to build GCM HTTP client")
+}
+
+fn build_firebase_http_client() -> Result<reqwest::Client> {
+    let mut default_headers = HeaderMap::new();
+    default_headers.insert("X-Android-Package", HeaderValue::from_static(ANDROID_PACKAGE));
+    default_headers.insert("X-Android-Cert", HeaderValue::from_static(ANDROID_CERT_SHA1));
+
+    reqwest::Client::builder()
+        .default_headers(default_headers)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .context("failed to build Firebase HTTP client")
+}
+
+/// Checks in existing credentials with Google GCM, or performs a full GCM + FCM registration.
+/// Returns `(credentials, did_register_new)`.
+pub async fn checkin_or_register(
+    existing: Option<FcmCredentials>,
+) -> Result<(FcmCredentials, bool)> {
+    let gcm_client = build_gcm_http_client()?;
+    let firebase_client = build_firebase_http_client()?;
+
+    if let Some(creds) = existing {
+        if let (Ok(android_id), Ok(sec_token)) = (
+            creds.gcm.android_id.parse::<i64>(),
+            creds.gcm.security_token.parse::<u64>(),
+        ) {
+            if gcm_check_in(&gcm_client, Some(android_id), Some(sec_token))
+                .await
+                .is_ok()
+            {
+                tracing::debug!("FCM checkin succeeded with stored credentials");
+                return Ok((creds, false));
+            }
+            tracing::warn!("Stored FCM credentials checkin failed; registering fresh device");
+        }
+    }
+
+    let fresh = register_fresh(&gcm_client, &firebase_client).await?;
+    Ok((fresh, true))
+}
+
+async fn register_fresh(
+    gcm_client: &reqwest::Client,
+    firebase_client: &reqwest::Client,
+) -> Result<FcmCredentials> {
+    let keys = generate_keys()?;
+    let (android_id, security_token) = gcm_check_in(gcm_client, None, None).await?;
+    let gcm = gcm_register(gcm_client, android_id, security_token).await?;
+    let installation = fcm_install(firebase_client).await?;
+    let registration = fcm_register(firebase_client, &gcm, &installation, &keys).await?;
+
+    Ok(FcmCredentials {
+        gcm,
+        keys,
+        fcm: FcmSection {
+            registration,
+            installation: Some(installation),
+            extra: HashMap::new(),
+        },
+        config: Some(FcmStoredConfig {
+            bundle_id: Some(ANDROID_PACKAGE.to_string()),
+            project_id: Some(FIREBASE_PROJECT_ID.to_string()),
+            vapid_key: Some(GCM_SERVER_KEY_B64.to_string()),
+            extra: HashMap::new(),
+        }),
+        extra: HashMap::new(),
+    })
+}
+
+fn generate_keys() -> Result<FcmKeys> {
+    let mut rng = rand::thread_rng();
+    let sk = SecretKey::random(&mut rng);
+    let pk_bytes = sk.public_key().to_encoded_point(false);
+    let pkcs8_der = sk
+        .to_pkcs8_der()
+        .map_err(|e| anyhow!("PKCS#8 encode failed: {e}"))?;
+
+    let mut secret = [0u8; 16];
+    rng.fill_bytes(&mut secret);
+
+    Ok(FcmKeys {
+        public: URL_SAFE.encode(pk_bytes.as_bytes()),
+        private: URL_SAFE.encode(pkcs8_der.as_bytes()),
+        secret: URL_SAFE.encode(secret),
+        extra: HashMap::new(),
+    })
+}
+
+fn build_checkin_payload(android_id: Option<i64>, security_token: Option<u64>) -> Vec<u8> {
+    let req = AndroidCheckinRequest {
+        id: android_id,
+        checkin: Some(AndroidCheckinProto {
+            r#type: Some(DEVICE_CHROME_BROWSER),
+            chrome_build: Some(ChromeBuildProto {
+                platform: Some(PLATFORM_LINUX),
+                chrome_version: Some(CHROME_VERSION.to_string()),
+                channel: Some(CHANNEL_STABLE),
+            }),
+        }),
+        security_token,
+        version: Some(3),
+        user_serial_number: Some(0),
+    };
+    req.encode_to_vec()
+}
+
+async fn gcm_check_in(
+    client: &reqwest::Client,
+    android_id: Option<i64>,
+    security_token: Option<u64>,
+) -> Result<(u64, u64)> {
+    let mut payload = build_checkin_payload(android_id, security_token);
+    let mut last_err = anyhow!("GCM checkin did not execute");
+
+    for attempt in 1..=3 {
+        match client
+            .post(GCM_CHECKIN_URL)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(payload.clone())
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let bytes = resp.bytes().await?;
+                let decoded = AndroidCheckinResponse::decode(bytes)
+                    .context("failed to decode AndroidCheckinResponse protobuf")?;
+                let aid = decoded
+                    .android_id
+                    .ok_or_else(|| anyhow!("checkin response missing android_id"))?;
+                let st = decoded
+                    .security_token
+                    .ok_or_else(|| anyhow!("checkin response missing security_token"))?;
+                return Ok((aid, st));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                last_err = anyhow!("GCM checkin HTTP {status}: {text}");
+                // If checking in with existing id failed, fall back to fresh checkin on retry
+                if android_id.is_some() {
+                    return Err(last_err);
+                }
+                payload = build_checkin_payload(None, None);
+            }
+            Err(e) => {
+                last_err = e.into();
+            }
+        }
+        tracing::warn!("GCM checkin attempt {attempt}/3 failed: {last_err}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    Err(last_err)
+}
+
+async fn gcm_register(
+    client: &reqwest::Client,
+    android_id: u64,
+    security_token: u64,
+) -> Result<FcmGcmCredentials> {
+    let gcm_app_id = format!("wp:{ANDROID_PACKAGE}#{}", Uuid::new_v4());
+    let aid_str = android_id.to_string();
+    let st_str = security_token.to_string();
+
+    let form = [
+        ("app", "org.chromium.linux"),
+        ("X-subtype", gcm_app_id.as_str()),
+        ("device", aid_str.as_str()),
+        ("sender", GCM_SERVER_KEY_B64),
+    ];
+
+    let mut last_err = anyhow!("GCM register did not execute");
+    for attempt in 1..=4 {
+        match client
+            .post(GCM_REGISTER_URL)
+            .header("Authorization", format!("AidLogin {aid_str}:{st_str}"))
+            .form(&form)
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let text = resp.text().await.unwrap_or_default();
+                if text.contains("Error") {
+                    last_err = anyhow!("GCM register returned: {text}");
+                } else if let Some((_, token)) = text.split_once('=') {
+                    return Ok(FcmGcmCredentials {
+                        token: token.trim().to_string(),
+                        app_id: gcm_app_id,
+                        android_id: aid_str,
+                        security_token: st_str,
+                        extra: HashMap::new(),
+                    });
+                } else {
+                    last_err = anyhow!("unexpected GCM register body: {text}");
+                }
+            }
+            Err(e) => {
+                last_err = e.into();
+            }
+        }
+        tracing::warn!("GCM register attempt {attempt}/4 failed: {last_err}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    Err(last_err)
+}
+
+async fn fcm_install(client: &reqwest::Client) -> Result<FcmInstallation> {
+    let mut fid = [0u8; 17];
+    rand::thread_rng().fill_bytes(&mut fid);
+    // Replace top 4 bits with FID header 0b0111
+    fid[0] = 0b0111_0000 | (fid[0] & 0b0000_1111);
+    let fid64 = STANDARD.encode(fid);
+
+    let hb_header = STANDARD.encode(r#"{"heartbeats":[],"version":2}"#);
+    let url = format!("{FCM_INSTALLATION_BASE}projects/{FIREBASE_PROJECT_ID}/installations");
+    let body = json!({
+        "appId": FIREBASE_APP_ID,
+        "authVersion": AUTH_VERSION,
+        "fid": fid64,
+        "sdkVersion": SDK_VERSION,
+    });
+
+    let resp = client
+        .post(&url)
+        .header("x-firebase-client", hb_header)
+        .header("x-goog-api-key", FIREBASE_API_KEY)
+        .json(&body)
+        .send()
+        .await
+        .context("FCM installation request failed")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("FCM installation HTTP {status}: {text}"));
+    }
+
+    let data: Value = resp.json().await?;
+    let auth_token = data
+        .pointer("/authToken/token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("FCM installation missing authToken.token"))?
+        .to_string();
+    let expires_in = data
+        .pointer("/authToken/expiresIn")
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim_end_matches('s').parse::<i64>().ok())
+        .unwrap_or(604_800);
+    let refresh_token = data
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let returned_fid = data
+        .get("fid")
+        .and_then(Value::as_str)
+        .unwrap_or(&fid64)
+        .to_string();
+    let created_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+
+    Ok(FcmInstallation {
+        token: auth_token,
+        expires_in,
+        refresh_token,
+        fid: returned_fid,
+        created_at,
+        extra: HashMap::new(),
+    })
+}
+
+async fn fcm_register(
+    client: &reqwest::Client,
+    gcm: &FcmGcmCredentials,
+    installation: &FcmInstallation,
+    keys: &FcmKeys,
+) -> Result<FcmRegistration> {
+    let url = format!("{FCM_REGISTRATION_BASE}projects/{FIREBASE_PROJECT_ID}/registrations");
+    let body = json!({
+        "web": {
+            "applicationPubKey": Value::Null,
+            "auth": keys.secret,
+            "endpoint": format!("{FCM_SEND_URL}{}", gcm.token),
+            "p256dh": keys.public,
+        }
+    });
+
+    let mut last_err = anyhow!("FCM register did not execute");
+    for attempt in 1..=2 {
+        match client
+            .post(&url)
+            .header("x-goog-api-key", FIREBASE_API_KEY)
+            .header("x-goog-firebase-installations-auth", &installation.token)
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                let reg: FcmRegistration = resp
+                    .json()
+                    .await
+                    .context("failed to parse FCM registration response")?;
+                return Ok(reg);
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                last_err = anyhow!("FCM registration HTTP {status}: {text}");
+            }
+            Err(e) => {
+                last_err = e.into();
+            }
+        }
+        tracing::warn!("FCM register attempt {attempt}/2 failed: {last_err}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    Err(last_err)
+}
