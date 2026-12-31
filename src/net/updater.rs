@@ -27,46 +27,49 @@ pub struct UpdateInfo {
 
 fn parse_version(raw: &str) -> Option<Version> {
     let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    Version::parse(cleaned).ok().or_else(|| {
-        let mut parts: Vec<u64> = cleaned
-            .split(['-', '+'])
-            .next()?
-            .split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
-            .collect();
-        while parts.len() < 3 {
-            parts.push(0);
-        }
-        Some(Version::new(parts[0], parts[1], parts[2]))
-    })
+    if let Ok(version) = Version::parse(cleaned) {
+        return Some(version);
+    }
+    // Older releases used short versions such as v1 or v1.2.
+    let mut parts = cleaned.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    parts
+        .next()
+        .is_none()
+        .then(|| Version::new(major, minor, 0))
 }
 
-pub async fn check_for_update() -> Option<UpdateInfo> {
+pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     check_for_update_at(&api_url, VERSION).await
 }
 
-pub async fn check_for_update_at(api_url: &str, current_version: &str) -> Option<UpdateInfo> {
+pub async fn check_for_update_at(
+    api_url: &str,
+    current_version: &str,
+) -> Result<Option<UpdateInfo>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("RiotMobile-2FA-RS-Updater")
-        .build()
-        .ok()?;
-    let resp = client
+        .build()?;
+    let release: Value = client
         .get(api_url)
         .header("Accept", "application/vnd.github+json")
         .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let release: Value = resp.json().await.ok()?;
-    let tag = release.get("tag_name").and_then(Value::as_str)?.to_string();
-    let latest_ver = parse_version(&tag)?;
-    let curr_ver = parse_version(current_version)?;
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let tag = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .context("missing release tag")?
+        .to_string();
+    let latest_ver = parse_version(&tag).context("invalid release version")?;
+    let curr_ver = parse_version(current_version).context("invalid current version")?;
     if latest_ver <= curr_ver {
-        return None;
+        return Ok(None);
     }
 
     let assets = release
@@ -95,7 +98,7 @@ pub async fn check_for_update_at(api_url: &str, current_version: &str) -> Option
         find_asset(&|n| n == target_sha).map(|(_, url)| url)
     });
 
-    Some(UpdateInfo {
+    Ok(Some(UpdateInfo {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         tag,
         url: release
@@ -112,7 +115,19 @@ pub async fn check_for_update_at(api_url: &str, current_version: &str) -> Option
             .unwrap_or("")
             .trim()
             .to_string(),
-    })
+    }))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Update cancelled")]
+pub struct Cancelled;
+
+pub fn check_cancelled(flag: &AtomicBool) -> Result<(), Cancelled> {
+    if flag.load(Ordering::Relaxed) {
+        Err(Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 /// Downloads an update asset with progress reporting, cancellation, and optional SHA-256 verification.
@@ -122,6 +137,7 @@ pub async fn download_update(
     cancelled: Arc<AtomicBool>,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
+    check_cancelled(&cancelled)?;
     let asset_url = info
         .asset_url
         .as_deref()
@@ -137,7 +153,11 @@ pub async fn download_update(
         .build()?;
 
     let expected_sha256 = if let Some(sha_url) = info.sha256_url.as_deref() {
-        fetch_expected_sha256(&client, sha_url).await.ok()
+        Some(
+            fetch_expected_sha256(&client, sha_url)
+                .await
+                .context("could not verify the published checksum")?,
+        )
     } else {
         None
     };
@@ -147,30 +167,25 @@ pub async fn download_update(
             "riotmobile2fa-update-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        fs::create_dir_all(&dir)?;
-        dir.join(
-            info.asset_name
-                .as_deref()
-                .unwrap_or("RiotMobile-2FA-RS-Setup.exe"),
-        )
+        fs::create_dir(&dir)?;
+        dir.join("RiotMobile-2FA-RS-Setup.exe")
     } else {
         let mut s = target_exe.as_os_str().to_os_string();
-        s.push(".new");
+        s.push(format!(".{}.new", uuid::Uuid::new_v4().simple()));
         PathBuf::from(s)
     };
 
     let result = (async {
+        check_cancelled(&cancelled)?;
         let resp = client.get(asset_url).send().await?.error_for_status()?;
         let total = resp.content_length().unwrap_or(0);
         let mut stream = resp.bytes_stream();
-        let mut file = File::create(&dest_path)?;
+        let mut file = File::create_new(&dest_path)?;
         let mut hasher = Sha256::new();
         let mut done: u64 = 0;
 
         while let Some(chunk) = stream.next().await {
-            if cancelled.load(Ordering::Relaxed) {
-                return Err(anyhow!("Update download cancelled"));
-            }
+            check_cancelled(&cancelled)?;
             let bytes = chunk?;
             file.write_all(&bytes)?;
             hasher.update(&bytes);
@@ -180,7 +195,7 @@ pub async fn download_update(
         file.flush()?;
         file.sync_all()?;
 
-        if total > 0 && done < total {
+        if done == 0 || (total > 0 && done != total) {
             return Err(anyhow!("Download incomplete ({done} of {total} bytes)"));
         }
 
@@ -192,18 +207,26 @@ pub async fn download_update(
                 ));
             }
         }
+        check_cancelled(&cancelled)?;
         Ok(dest_path.clone())
     })
     .await;
 
     if result.is_err() {
-        let _ = fs::remove_file(&dest_path);
-        if is_installer && let Some(parent) = dest_path.parent() {
-            let _ = fs::remove_dir(parent);
-        }
+        discard_download(&dest_path);
     }
-
     result
+}
+
+pub(crate) fn discard_download(path: &Path) {
+    let _ = fs::remove_file(path);
+    if path
+        .file_name()
+        .is_some_and(|n| n == "RiotMobile-2FA-RS-Setup.exe")
+        && let Some(parent) = path.parent()
+    {
+        let _ = fs::remove_dir(parent);
+    }
 }
 
 async fn fetch_expected_sha256(client: &reqwest::Client, url: &str) -> Result<String> {
@@ -281,6 +304,50 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn malformed_versions_are_not_treated_as_current() {
+        assert_eq!(parse_version("v1.2"), Some(Version::new(1, 2, 0)));
+        assert_eq!(parse_version("vgarbage"), None);
+        assert_eq!(parse_version(""), None);
+    }
+
+    #[tokio::test]
+    async fn malformed_published_checksum_stops_the_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad")
+                .await
+                .unwrap();
+        });
+        let info = UpdateInfo {
+            tag: "v1".into(),
+            version: "1".into(),
+            url: url.clone(),
+            notes: String::new(),
+            asset_name: Some("app.exe".into()),
+            asset_url: Some(url.clone()),
+            sha256_url: Some(url),
+        };
+        let dir = TempDir::new().unwrap();
+        let err = download_update(
+            &info,
+            &dir.path().join("app.exe"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| panic!("must not download"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("published checksum"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn updater_checks_downloads_and_verifies_sha256() {
         let payload = b"rust-gpui-binary-payload";
@@ -327,6 +394,7 @@ mod tests {
 
         let info = check_for_update_at(&format!("{base}/releases/latest"), "0.1.0")
             .await
+            .unwrap()
             .expect("should detect v9.9.9 update");
         assert_eq!(info.version, "9.9.9");
         assert!(info.sha256_url.is_some());

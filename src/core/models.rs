@@ -239,22 +239,22 @@ impl QrGeoInfo {
             return Self::default();
         };
         for key in ["request", "auth_session"] {
-            if let Some(node) = obj.get(key).and_then(|v| v.as_object()) {
-                if let Some(geo) = node.get("geolocation").and_then(|v| v.as_object()) {
-                    let lat = geo.get("lat").and_then(value_to_nonempty_string);
-                    let lon = geo.get("lon").and_then(value_to_nonempty_string);
-                    if lat.is_some() && lon.is_some() {
-                        let timestamp_ms = node.get("timestamp").and_then(|v| match v {
-                            Value::Number(n) => n.as_i64(),
-                            Value::String(s) => s.parse::<i64>().ok(),
-                            _ => None,
-                        });
-                        return Self {
-                            lat,
-                            lon,
-                            timestamp_ms,
-                        };
-                    }
+            if let Some(node) = obj.get(key).and_then(|v| v.as_object())
+                && let Some(geo) = node.get("geolocation").and_then(|v| v.as_object())
+            {
+                let lat = geo.get("lat").and_then(value_to_nonempty_string);
+                let lon = geo.get("lon").and_then(value_to_nonempty_string);
+                if lat.is_some() && lon.is_some() {
+                    let timestamp_ms = node.get("timestamp").and_then(|v| match v {
+                        Value::Number(n) => n.as_i64(),
+                        Value::String(s) => s.parse::<i64>().ok(),
+                        _ => None,
+                    });
+                    return Self {
+                        lat,
+                        lon,
+                        timestamp_ms,
+                    };
                 }
             }
         }

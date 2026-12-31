@@ -30,7 +30,7 @@ const HEARTBEAT_TIMEOUT_SECS: u64 = 10;
 pub enum McsOutput {
     Connected,
     Push {
-        payload: MfaPushPayload,
+        payload: Box<MfaPushPayload>,
         persistent_id: Option<String>,
     },
     /// A push arrived that could not be decrypted/parsed; caller still persists its ID
@@ -277,7 +277,7 @@ pub async fn run_mcs_session(
                                 match handle_data_stanza(creds, &stanza) {
                                     Ok(Some(payload)) => {
                                         on_event(McsOutput::Push {
-                                            payload,
+                                            payload: Box::new(payload),
                                             persistent_id: pid.clone(),
                                         });
                                     }

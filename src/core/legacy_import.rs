@@ -8,7 +8,6 @@ use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHT
 use windows::core::HSTRING;
 
 use crate::core::models::{Account, FcmCredentials};
-use crate::core::storage::MAX_PERSISTENT_IDS;
 
 /// Default data directory used by `Askin242/RiotGames-Mobile-2FA-Bypass`.
 pub fn default_legacy_dir() -> Option<PathBuf> {
@@ -74,20 +73,18 @@ pub fn inspect_legacy_source(path: &Path) -> Result<LegacySourceInspection> {
 
     if let Some(dir) = dir_opt {
         let creds_file = dir.join("fcm_credentials.json");
-        if creds_file.is_file() {
-            if let Ok(raw) = fs::read_to_string(&creds_file) {
-                if let Ok(parsed) = serde_json::from_str::<FcmCredentials>(&raw) {
-                    fcm_credentials = Some(parsed);
-                }
-            }
+        if creds_file.is_file()
+            && let Ok(raw) = fs::read_to_string(&creds_file)
+            && let Ok(parsed) = serde_json::from_str::<FcmCredentials>(&raw)
+        {
+            fcm_credentials = Some(parsed);
         }
         let pids_file = dir.join("fcm_persistent_ids.json");
-        if pids_file.is_file() {
-            if let Ok(raw) = fs::read_to_string(&pids_file) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                    persistent_ids = parsed;
-                }
-            }
+        if pids_file.is_file()
+            && let Ok(raw) = fs::read_to_string(&pids_file)
+            && let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            persistent_ids = parsed;
         }
     }
 
@@ -260,21 +257,20 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
         }
 
         // 2. Check PUUID match with different seed
-        if let Some(inc_puuid) = inc.puuid.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(idx) = existing
+        if let Some(inc_puuid) = inc.puuid.as_deref().filter(|s| !s.is_empty())
+            && let Some(idx) = existing
                 .iter()
                 .position(|e| e.puuid.as_deref() == Some(inc_puuid))
-            {
-                rows.push(ImportPlanRow {
-                    incoming: inc.clone(),
-                    kind: ImportMatchKind::PuuidConflict {
-                        existing_index: idx,
-                    },
-                    // Safe default: highlight conflict; user decides, default to Skip unless user chooses Replace
-                    action: ImportAction::Skip,
-                });
-                continue;
-            }
+        {
+            rows.push(ImportPlanRow {
+                incoming: inc.clone(),
+                kind: ImportMatchKind::PuuidConflict {
+                    existing_index: idx,
+                },
+                // Safe default: highlight conflict; user decides, default to Skip unless user chooses Replace
+                action: ImportAction::Skip,
+            });
+            continue;
         }
 
         // 3. Brand new account
@@ -372,13 +368,13 @@ pub fn apply_import_plan(
                 }
             }
             ImportAction::Merge => {
-                if let ImportMatchKind::UpgradeMerge { existing_index, .. } = row.kind {
-                    if let Some(slot) = out.get_mut(existing_index) {
-                        merge_account(slot, &row.incoming);
-                        summary.merged += 1;
-                        if slot.has_push_capability() {
-                            summary.push_refresh_indices.push(existing_index);
-                        }
+                if let ImportMatchKind::UpgradeMerge { existing_index, .. } = row.kind
+                    && let Some(slot) = out.get_mut(existing_index)
+                {
+                    merge_account(slot, &row.incoming);
+                    summary.merged += 1;
+                    if slot.has_push_capability() {
+                        summary.push_refresh_indices.push(existing_index);
                     }
                 }
             }
@@ -389,13 +385,13 @@ pub fn apply_import_plan(
                     | ImportMatchKind::ExactDuplicate { existing_index } => Some(existing_index),
                     ImportMatchKind::New => None,
                 };
-                if let Some(idx) = target_idx {
-                    if let Some(slot) = out.get_mut(idx) {
-                        *slot = row.incoming.clone();
-                        summary.replaced += 1;
-                        if slot.has_push_capability() {
-                            summary.push_refresh_indices.push(idx);
-                        }
+                if let Some(idx) = target_idx
+                    && let Some(slot) = out.get_mut(idx)
+                {
+                    *slot = row.incoming.clone();
+                    summary.replaced += 1;
+                    if slot.has_push_capability() {
+                        summary.push_refresh_indices.push(idx);
                     }
                 }
             }
@@ -405,22 +401,10 @@ pub fn apply_import_plan(
     (out, summary)
 }
 
-/// Unions two `persistent_ids` lists (deduplicated, preserving order, capped at `MAX_PERSISTENT_IDS`).
-pub fn union_persistent_ids(existing: &[String], incoming: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
-    for id in existing.iter().chain(incoming.iter()) {
-        if !id.is_empty() && seen.insert(id.clone()) {
-            merged.push(id.clone());
-        }
-    }
-    let start = merged.len().saturating_sub(MAX_PERSISTENT_IDS);
-    merged[start..].to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::storage::union_persistent_ids;
     use std::collections::HashMap;
     use tempfile::TempDir;
 

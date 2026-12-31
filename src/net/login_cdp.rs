@@ -57,10 +57,10 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
 
     // 1. Check Windows App Paths registry keys (prefer Chrome first to avoid Edge tracking rules)
     for exe in ["chrome.exe", "msedge.exe", "brave.exe"] {
-        if let Some(path) = query_app_path_registry(exe) {
-            if path.is_file() {
-                return Some(path);
-            }
+        if let Some(path) = query_app_path_registry(exe)
+            && path.is_file()
+        {
+            return Some(path);
         }
     }
 
@@ -311,12 +311,11 @@ where
     let read_fut = async {
         while let Some(msg) = ws.next().await {
             let msg = msg?;
-            if let Message::Text(txt) = msg {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(Value::as_u64) == Some(id) {
-                        return Ok(v);
-                    }
-                }
+            if let Message::Text(txt) = msg
+                && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                && v.get("id").and_then(Value::as_u64) == Some(id)
+            {
+                return Ok(v);
             }
         }
         Err(anyhow!("CDP WebSocket closed"))
@@ -360,10 +359,10 @@ fn cookie_expiry(cookies: &[Value], host: &str, name: &str) -> Option<i64> {
         if c.get("name").and_then(Value::as_str) == Some(name) {
             let domain = c.get("domain").and_then(Value::as_str).unwrap_or("");
             if domain_matches(domain, host) {
-                if let Some(exp) = c.get("expires").and_then(Value::as_f64) {
-                    if exp > 0.0 {
-                        return Some(exp as i64);
-                    }
+                if let Some(exp) = c.get("expires").and_then(Value::as_f64)
+                    && exp > 0.0
+                {
+                    return Some(exp as i64);
                 }
                 return None;
             }

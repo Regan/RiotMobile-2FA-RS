@@ -117,10 +117,9 @@ pub fn extract_seed(input: &str) -> Option<String> {
                 if let Some(val) = kv
                     .strip_prefix("seed=")
                     .or_else(|| kv.strip_prefix("secret="))
+                    && !val.is_empty()
                 {
-                    if !val.is_empty() {
-                        return Some(val.to_string());
-                    }
+                    return Some(val.to_string());
                 }
             }
         }

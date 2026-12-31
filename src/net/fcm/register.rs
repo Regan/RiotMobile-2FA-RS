@@ -73,20 +73,20 @@ pub async fn checkin_or_register(
     let gcm_client = build_gcm_http_client()?;
     let firebase_client = build_firebase_http_client()?;
 
-    if let Some(creds) = existing {
-        if let (Ok(android_id), Ok(sec_token)) = (
+    if let Some(creds) = existing
+        && let (Ok(android_id), Ok(sec_token)) = (
             creds.gcm.android_id.parse::<i64>(),
             creds.gcm.security_token.parse::<u64>(),
-        ) {
-            if gcm_check_in(&gcm_client, Some(android_id), Some(sec_token))
-                .await
-                .is_ok()
-            {
-                tracing::debug!("FCM checkin succeeded with stored credentials");
-                return Ok((creds, false));
-            }
-            tracing::warn!("Stored FCM credentials checkin failed; registering fresh device");
+        )
+    {
+        if gcm_check_in(&gcm_client, Some(android_id), Some(sec_token))
+            .await
+            .is_ok()
+        {
+            tracing::debug!("FCM checkin succeeded with stored credentials");
+            return Ok((creds, false));
         }
+        tracing::warn!("Stored FCM credentials checkin failed; registering fresh device");
     }
 
     let fresh = register_fresh(&gcm_client, &firebase_client).await?;

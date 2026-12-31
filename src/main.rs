@@ -20,7 +20,7 @@ use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
 };
 use riot_mobile_2fa_rs::platform::window_ext::set_app_user_model_id;
-use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow};
+use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow, WindowDependencies};
 use riot_mobile_2fa_rs::ui::theme::{MAIN_WIN_H, MAIN_WIN_W, load_embedded_icon_rgba};
 use riot_mobile_2fa_rs::version::{APP_NAME, APP_USER_MODEL_ID};
 
@@ -167,14 +167,16 @@ fn main() {
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 MainWindow::new(
-                    storage_for_app,
-                    accounts,
-                    api,
-                    rt_handle,
-                    fcm_for_app,
-                    fcm_rx,
-                    cmd_rx,
-                    window_visible,
+                    WindowDependencies {
+                        storage: storage_for_app,
+                        accounts,
+                        api,
+                        runtime: rt_handle,
+                        fcm: fcm_for_app,
+                        fcm_rx,
+                        cmd_rx,
+                        window_visible,
+                    },
                     window,
                     cx,
                 )

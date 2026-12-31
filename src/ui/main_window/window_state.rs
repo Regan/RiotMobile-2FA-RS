@@ -2,29 +2,49 @@ use std::sync::atomic::Ordering;
 
 use gpui::{Context, Window};
 
-use super::{Account, ActiveModal, AppCommand, AppSettings, GlobalTray, MainWindow, compute_codes};
+use super::{ActiveModal, AppCommand, AppSettings, GlobalTray, MainWindow, compute_codes};
 use crate::platform::notifications::show_toast_notification;
 use crate::platform::window_ext::{hide_window, hwnd_from_gpui_window, show_and_focus_window};
+use crate::services::accounts::{Accounts, EditError};
 use crate::version::APP_NAME;
 
 impl MainWindow {
-    #[must_use]
-    pub(super) fn persist_accounts(&mut self, next: Vec<Account>, cx: &mut Context<Self>) -> bool {
-        if self.accounts.replace(next).is_err() {
-            tracing::error!("Could not save account vault");
-            self.modal = Some(ActiveModal::Notice {
-                title: "Save failed".into(),
-                message: "No account changes were saved. Check disk space and file permissions, then try again.".into(),
-                is_warning: true,
-            });
-            cx.notify();
-            return false;
+    pub(super) fn edit_accounts<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut Accounts) -> Result<T, EditError>,
+    ) -> Option<T> {
+        let previous = self.accounts.generation();
+        match edit(&mut self.accounts) {
+            Ok(result) => {
+                if previous != self.accounts.generation() {
+                    self.cached_codes = compute_codes(&self.accounts);
+                    self.pinned_accounts
+                        .retain(|id| self.accounts.contains_id(*id));
+                    if !self.accounts.is_empty() {
+                        self.legacy_banner_count = None;
+                    }
+                    cx.notify();
+                }
+                Some(result)
+            }
+            Err(error) => {
+                let (title, message) = match error {
+                    EditError::Stale => ("Account changed", error.to_string()),
+                    EditError::Save(_) => {
+                        tracing::error!("Could not save account vault");
+                        ("Save failed", "No account changes were saved. Check disk space and file permissions, then try again.".into())
+                    }
+                };
+                self.modal = Some(ActiveModal::Notice {
+                    title: title.into(),
+                    message,
+                    is_warning: true,
+                });
+                cx.notify();
+                None
+            }
         }
-        self.cached_codes = compute_codes(&self.accounts);
-        if !self.accounts.is_empty() {
-            self.legacy_banner_count = None;
-        }
-        true
     }
 
     #[must_use]
@@ -47,9 +67,9 @@ impl MainWindow {
     }
 
     pub(super) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_menu_seed = None;
-        self.hovered_code_seed = None;
-        self.pinned_code_seeds.clear();
+        self.menu_account = None;
+        self.hovered_account = None;
+        self.pinned_accounts.clear();
         if matches!(
             self.modal,
             Some(ActiveModal::Import(_) | ActiveModal::ViewSeed { .. } | ActiveModal::Share { .. })

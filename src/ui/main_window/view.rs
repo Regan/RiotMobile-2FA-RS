@@ -1,6 +1,6 @@
 use gpui::{ClipboardItem, Context, Render, Window, WindowControlArea, div, prelude::*, px};
 
-use super::{Account, ActiveModal, FcmStatus, ImportTab, MainWindow};
+use super::{AccountKey, ActiveModal, FcmStatus, ImportTab, MainWindow};
 use crate::core::auth_totp::format_code_spaced;
 use crate::core::share::export_account;
 use crate::ui::countdown_ring::countdown_ring;
@@ -17,31 +17,16 @@ impl Render for MainWindow {
         };
 
         let q_lower = self.filter_query.trim().to_ascii_lowercase();
-        let filtered: Vec<(usize, Account, String)> = self
+        let card_elements: Vec<_> = self
             .accounts
             .iter()
             .enumerate()
-            .filter(|(_, a)| q_lower.is_empty() || a.name.to_ascii_lowercase().contains(&q_lower))
-            .map(|(i, a)| {
-                let code = self
-                    .cached_codes
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| "------".to_string());
-                (i, a.clone(), code)
+            .filter(|(_, account)| {
+                q_lower.is_empty() || account.name.to_ascii_lowercase().contains(&q_lower)
             })
+            .map(|(index, _)| self.render_account_card(index, cx).into_any_element())
             .collect();
-
-        let rem_frac = self.remaining_frac;
-        let rem_secs = self.remaining_secs;
-        let has_filtered = !filtered.is_empty();
-        let card_elements: Vec<_> = filtered
-            .into_iter()
-            .map(|(orig_idx, acc, raw_code)| {
-                self.render_account_card(orig_idx, acc, raw_code, rem_frac, rem_secs, cx)
-                    .into_any_element()
-            })
-            .collect();
+        let has_filtered = !card_elements.is_empty();
 
         div()
             .relative()
@@ -56,8 +41,8 @@ impl Render for MainWindow {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.open_menu_seed.is_some() {
-                        this.open_menu_seed = None;
+                    if this.menu_account.is_some() {
+                        this.menu_account = None;
                         cx.notify();
                     }
                 }),
@@ -461,27 +446,29 @@ impl Render for MainWindow {
                 )
             })
             // In-Window Modal Backdrop & Content
-            .when_some(self.modal.clone(), |el, modal| {
-                el.child(render_modal_overlay(&modal, self, cx))
+            .when_some(self.modal.as_ref(), |el, modal| {
+                el.child(render_modal_overlay(modal, self, cx))
             })
     }
 }
 
 impl MainWindow {
-    fn render_account_card(
-        &self,
-        orig_idx: usize,
-        acc: Account,
-        raw_code: String,
-        rem_frac: f32,
-        rem_secs: u64,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let norm_seed = acc.normalized_seed();
-        let is_pinned = self.pinned_code_seeds.contains(&norm_seed);
-        let is_hovered = self.hovered_code_seed.as_deref() == Some(norm_seed.as_str());
-        let is_revealed = is_pinned || is_hovered;
-        let menu_open = self.open_menu_seed.as_deref() == Some(norm_seed.as_str());
+    fn copy_code(&mut self, key: AccountKey, cx: &mut Context<Self>) {
+        if let Some(account) = self.accounts.lookup(key)
+            && let Ok(code) = crate::core::auth_totp::get_code(&account.seed)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(code));
+            self.show_toast("Copied to clipboard", cx);
+        }
+    }
+
+    fn render_account_card(&self, orig_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let acc = &self.accounts[orig_idx];
+        let key = self.accounts.key(orig_idx);
+        let id = key.id;
+        let is_pinned = self.pinned_accounts.contains(&id);
+        let is_revealed = is_pinned || self.hovered_account == Some(id);
+        let menu_open = self.menu_account == Some(id);
 
         let has_push = acc.has_push_capability();
         let has_qr = acc.has_qr_capability();
@@ -494,17 +481,13 @@ impl MainWindow {
             ("TOTP only", theme::muted())
         };
 
-        let formatted_code = format_code_spaced(&raw_code);
-        let seed_for_hover = norm_seed.clone();
-        let seed_for_pin = norm_seed.clone();
-        let seed_for_menu = norm_seed.clone();
-        let code_for_pin_copy = raw_code.clone();
-        let code_for_copy = raw_code.clone();
-
-        let acc_for_view = acc.clone();
-        let acc_for_copy_seed = acc.clone();
-        let acc_for_share = acc.clone();
-        let name_for_remove = acc.name.clone();
+        let formatted_code = if is_revealed {
+            format_code_spaced(&self.cached_codes[orig_idx])
+        } else {
+            "••• •••".to_string()
+        };
+        let rem_frac = self.remaining_frac;
+        let rem_secs = self.remaining_secs;
 
         div()
             .relative()
@@ -581,7 +564,7 @@ impl MainWindow {
                                             s.bg(theme::btn_hover()).border_color(theme::accent())
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.start_qr_scan(Some(orig_idx), window, cx);
+                                            this.start_qr_scan(Some(key), window, cx);
                                         }))
                                         .child("▣"),
                                 )
@@ -603,13 +586,8 @@ impl MainWindow {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.open_menu_seed.as_deref()
-                                            == Some(seed_for_menu.as_str())
-                                        {
-                                            this.open_menu_seed = None;
-                                        } else {
-                                            this.open_menu_seed = Some(seed_for_menu.clone());
-                                        }
+                                        this.menu_account =
+                                            (this.menu_account != Some(id)).then_some(id);
                                         cx.notify();
                                     }))
                                     .child("⋮"),
@@ -642,24 +620,16 @@ impl MainWindow {
                             .cursor_pointer()
                             .on_hover(cx.listener(move |this, hovered, _, cx| {
                                 if *hovered {
-                                    this.hovered_code_seed = Some(seed_for_hover.clone());
-                                } else if this.hovered_code_seed.as_deref()
-                                    == Some(seed_for_hover.as_str())
-                                {
-                                    this.hovered_code_seed = None;
+                                    this.hovered_account = Some(id);
+                                } else if this.hovered_account == Some(id) {
+                                    this.hovered_account = None;
                                 }
                                 cx.notify();
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.pinned_code_seeds.remove(&seed_for_pin) {
-                                    this.pinned_code_seeds.insert(seed_for_pin.clone());
-                                    if code_for_pin_copy != "ERROR" && code_for_pin_copy != "------"
-                                    {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            code_for_pin_copy.clone(),
-                                        ));
-                                        this.show_toast("Copied to clipboard", cx);
-                                    }
+                                if !this.pinned_accounts.remove(&id) && this.accounts.current(key) {
+                                    this.pinned_accounts.insert(id);
+                                    this.copy_code(key, cx);
                                 }
                                 cx.notify();
                             }))
@@ -673,11 +643,7 @@ impl MainWindow {
                                     } else {
                                         theme::muted()
                                     })
-                                    .child(if is_revealed {
-                                        formatted_code
-                                    } else {
-                                        "••• •••".to_string()
-                                    }),
+                                    .child(formatted_code),
                             ),
                     )
                     .child(
@@ -717,12 +683,7 @@ impl MainWindow {
                                         s.bg(theme::btn_hover()).border_color(theme::accent())
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if code_for_copy != "ERROR" && code_for_copy != "------" {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code_for_copy.clone(),
-                                            ));
-                                            this.show_toast("Copied to clipboard", cx);
-                                        }
+                                        this.copy_code(key, cx);
                                     }))
                                     .child("⧉ Copy"),
                             )
@@ -753,8 +714,8 @@ impl MainWindow {
                             "Re-register Push",
                             theme::accent(),
                             cx.listener(move |this, _, window, cx| {
-                                this.open_menu_seed = None;
-                                this.reregister_push_single(orig_idx, window, cx);
+                                this.menu_account = None;
+                                this.reregister_push_single(key, window, cx);
                             }),
                         ))
                         .child(menu_item(
@@ -762,8 +723,8 @@ impl MainWindow {
                             "Refresh Session (Login)",
                             theme::text(),
                             cx.listener(move |this, _, window, cx| {
-                                this.open_menu_seed = None;
-                                this.refresh_session_via_login(orig_idx, window, cx);
+                                this.menu_account = None;
+                                this.refresh_session_via_login(key, window, cx);
                             }),
                         ))
                         .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
@@ -772,10 +733,13 @@ impl MainWindow {
                             "View Seed",
                             theme::text(),
                             cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
+                                this.menu_account = None;
+                                let Some(account) = this.accounts.lookup(key) else {
+                                    return;
+                                };
                                 this.modal = Some(ActiveModal::ViewSeed {
-                                    name: acc_for_view.name.clone(),
-                                    seed: acc_for_view.seed.clone(),
+                                    name: account.name.clone(),
+                                    seed: account.seed.clone(),
                                     copied: false,
                                 });
                                 cx.notify();
@@ -786,9 +750,12 @@ impl MainWindow {
                             "Copy Seed",
                             theme::text(),
                             cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
+                                this.menu_account = None;
+                                let Some(account) = this.accounts.lookup(key) else {
+                                    return;
+                                };
                                 cx.write_to_clipboard(ClipboardItem::new_string(
-                                    acc_for_copy_seed.seed.clone(),
+                                    account.seed.clone(),
                                 ));
                                 this.show_toast("Copied Base32 seed", cx);
                             }),
@@ -798,11 +765,14 @@ impl MainWindow {
                             "Share Account",
                             theme::text(),
                             cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
-                                match export_account(&acc_for_share) {
+                                this.menu_account = None;
+                                let Some(account) = this.accounts.lookup(key) else {
+                                    return;
+                                };
+                                match export_account(account) {
                                     Ok(code) => {
                                         this.modal = Some(ActiveModal::Share {
-                                            name: acc_for_share.name.clone(),
+                                            name: account.name.clone(),
                                             code,
                                             copied: false,
                                         });
@@ -826,10 +796,13 @@ impl MainWindow {
                             "Remove",
                             theme::danger(),
                             cx.listener(move |this, _, _, cx| {
-                                this.open_menu_seed = None;
+                                this.menu_account = None;
+                                let Some(account) = this.accounts.lookup(key) else {
+                                    return;
+                                };
                                 this.modal = Some(ActiveModal::RemoveConfirm {
-                                    index: orig_idx,
-                                    name: name_for_remove.clone(),
+                                    key,
+                                    name: account.name.clone(),
                                 });
                                 cx.notify();
                             }),

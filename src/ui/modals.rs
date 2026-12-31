@@ -7,6 +7,7 @@ use gpui::{ClipboardItem, Context, IntoElement, Window, div, prelude::*, px};
 use crate::core::legacy_import::{ImportPlanRow, LegacySourceInspection};
 use crate::core::models::Account;
 use crate::net::updater::UpdateInfo;
+use crate::services::accounts::{AccountKey, Accounts};
 use crate::ui::main_window::MainWindow;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
@@ -33,6 +34,7 @@ pub struct ImportModalState {
     pub source_path: Option<PathBuf>,
     pub inspection: Option<LegacySourceInspection>,
     pub legacy_error: Option<String>,
+    pub generation: u64,
     pub plan_rows: Vec<ImportPlanRow>,
     pub migrate_fcm: bool,
     pub status_error: Option<String>,
@@ -41,7 +43,7 @@ pub struct ImportModalState {
 #[derive(Clone)]
 pub struct QrConfirmState {
     pub account_name: String,
-    pub access_token: String,
+    pub key: AccountKey,
     pub suuid: String,
     pub cluster: String,
     pub location_text: String,
@@ -73,14 +75,14 @@ pub enum ActiveModal {
         copied: bool,
     },
     RemoveConfirm {
-        index: usize,
+        key: AccountKey,
         name: String,
     },
     AccountPicker {
         suuid: String,
         cluster: String,
-        /// `(account_index, display_label)`
-        choices: Vec<(usize, String)>,
+        /// `(account_key, display_label)`
+        choices: Vec<(AccountKey, String)>,
     },
     QrConfirm(QrConfirmState),
     Error {
@@ -116,8 +118,8 @@ pub fn render_modal_overlay(
         ActiveModal::ViewSeed { name, seed, copied } => {
             render_view_seed_modal(name, seed, *copied, cx).into_any_element()
         }
-        ActiveModal::RemoveConfirm { index, name } => {
-            render_remove_modal(*index, name, cx).into_any_element()
+        ActiveModal::RemoveConfirm { key, name } => {
+            render_remove_modal(*key, name, cx).into_any_element()
         }
         ActiveModal::AccountPicker {
             suuid,
@@ -320,7 +322,11 @@ fn render_view_seed_modal(
     )
 }
 
-fn render_remove_modal(index: usize, name: &str, cx: &mut Context<MainWindow>) -> impl IntoElement {
+fn render_remove_modal(
+    key: AccountKey,
+    name: &str,
+    cx: &mut Context<MainWindow>,
+) -> impl IntoElement {
     modal_shell("REMOVE ACCOUNT", cx).child(
         div()
             .flex()
@@ -364,7 +370,7 @@ fn render_remove_modal(index: usize, name: &str, cx: &mut Context<MainWindow>) -
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::danger()).text_color(theme::win_bg()))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_remove_account(index, cx);
+                                this.confirm_remove_account(key, cx);
                             }))
                             .child("Remove"),
                     ),
@@ -375,7 +381,7 @@ fn render_remove_modal(index: usize, name: &str, cx: &mut Context<MainWindow>) -
 fn render_account_picker(
     suuid: &str,
     cluster: &str,
-    choices: &[(usize, String)],
+    choices: &[(AccountKey, String)],
     cx: &mut Context<MainWindow>,
 ) -> impl IntoElement {
     let suuid_owned = suuid.to_string();
@@ -400,8 +406,8 @@ fn render_account_picker(
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .children(choices.iter().map(|(idx, label)| {
-                        let idx = *idx;
+                    .children(choices.iter().enumerate().map(|(idx, (key, label))| {
+                        let key = *key;
                         let s = suuid_owned.clone();
                         let c = cluster_owned.clone();
                         div()
@@ -418,7 +424,7 @@ fn render_account_picker(
                             .cursor_pointer()
                             .hover(|st| st.bg(theme::card_hover()).border_color(theme::accent()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.begin_qr_session_fetch(idx, s.clone(), c.clone(), window, cx);
+                                this.begin_qr_session_fetch(key, s.clone(), c.clone(), window, cx);
                             }))
                             .child(label.clone())
                     })),
@@ -955,7 +961,7 @@ fn render_update_modal(state: &UpdateModalState, cx: &mut Context<MainWindow>) -
                     .child(secondary_btn(
                         "upd-later",
                         if state.downloading { "Cancel" } else { "Later" },
-                        cx.listener(|this, _, _, cx| this.cancel_or_close_update(cx)),
+                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
                     ))
                     .when(!state.downloading, |el| {
                         el.child(primary_btn(
@@ -1014,7 +1020,7 @@ pub fn secondary_btn(
         .hover(|s| s.bg(theme::btn_hover()))
 }
 
-pub fn build_qr_account_choices(accounts: &[Account]) -> Vec<(usize, String)> {
+pub fn build_qr_account_choices(accounts: &Accounts) -> Vec<(AccountKey, String)> {
     let usable: Vec<(usize, &Account)> = accounts
         .iter()
         .enumerate()
@@ -1038,7 +1044,7 @@ pub fn build_qr_account_choices(accounts: &[Account]) -> Vec<(usize, String)> {
             } else {
                 acc.name.clone()
             };
-            (orig_idx, label)
+            (accounts.key(orig_idx), label)
         })
         .collect()
 }

@@ -440,10 +440,10 @@ impl Render for MfaPromptWindow {
 }
 
 pub fn format_attempted_time(attempted_at_ms: Option<i64>) -> String {
-    if let Some(ms) = attempted_at_ms {
-        if let Some(dt) = Local.timestamp_millis_opt(ms).single() {
-            return dt.format("%-I:%M:%S %p").to_string();
-        }
+    if let Some(ms) = attempted_at_ms
+        && let Some(dt) = Local.timestamp_millis_opt(ms).single()
+    {
+        return dt.format("%-I:%M:%S %p").to_string();
     }
     "just now".to_string()
 }

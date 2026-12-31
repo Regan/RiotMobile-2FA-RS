@@ -83,7 +83,7 @@ pub fn capture_region_luma(x: i32, y: i32, width: i32, height: i32) -> Result<Ve
 
         // Convert BGRA to luma8 using integer Rec.601 weights
         let mut luma = Vec::with_capacity((width as usize) * (height as usize));
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             let b = px[0] as u32;
             let g = px[1] as u32;
             let r = px[2] as u32;
@@ -108,10 +108,10 @@ fn try_decode_rqrr(luma: &[u8], width: usize, height: usize) -> Option<String> {
     let mut prepared =
         rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
     for grid in prepared.detect_grids() {
-        if let Ok((_meta, content)) = grid.decode() {
-            if !content.trim().is_empty() {
-                return Some(content);
-            }
+        if let Ok((_meta, content)) = grid.decode()
+            && !content.trim().is_empty()
+        {
+            return Some(content);
         }
     }
     None

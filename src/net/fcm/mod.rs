@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::core::debug_log::mask;
-use crate::core::models::{FcmCredentials, MfaPushPayload};
+use crate::core::models::MfaPushPayload;
 use crate::core::storage::AppStorage;
 use crate::net::fcm::mcs::{McsOutput, run_mcs_session};
 use crate::net::fcm::register::checkin_or_register;
@@ -24,8 +24,7 @@ pub enum FcmStatus {
 #[derive(Debug, Clone)]
 pub enum FcmEvent {
     StatusChanged(FcmStatus),
-    TokenReady(String),
-    PushReceived(MfaPushPayload),
+    PushReceived(Box<MfaPushPayload>),
 }
 
 /// Handle to the background pure-Rust FCM/MCS supervisor running on Tokio.
@@ -33,7 +32,7 @@ pub enum FcmEvent {
 pub struct FcmServiceHandle {
     token_rx: watch::Receiver<Option<String>>,
     stop_tx: watch::Sender<bool>,
-    reload_tx: tokio::sync::mpsc::UnboundedSender<Option<FcmCredentials>>,
+    reload_tx: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
 impl FcmServiceHandle {
@@ -80,14 +79,37 @@ impl FcmServiceHandle {
         tokio::time::timeout(timeout, fut).await.ok().flatten()
     }
 
-    /// Replaces active FCM credentials (e.g. after migrating `fcm_credentials.json` from Python)
-    /// and restarts the MCS listener cleanly.
-    pub fn reload_credentials(&self, creds: Option<FcmCredentials>) {
-        let _ = self.reload_tx.send(creds);
+    /// Storage is the only source of truth. Never write a second, queued copy of credentials.
+    pub fn reload_credentials(&self) -> bool {
+        self.reload_tx.send(()).is_ok()
     }
 
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
+    }
+}
+
+fn load_history(storage: &AppStorage) -> Vec<String> {
+    storage.load_persistent_ids().unwrap_or_else(|_| {
+        tracing::warn!("Could not read push history. Existing file left unchanged.");
+        Vec::new()
+    })
+}
+
+fn remember(storage: &AppStorage, ids: &mut Vec<String>, pid: String) {
+    if pid.is_empty() || ids.contains(&pid) {
+        return;
+    }
+    match storage.merge_persistent_ids(std::slice::from_ref(&pid)) {
+        Ok(merged) => *ids = merged,
+        Err(_) => {
+            tracing::warn!("Could not save push history");
+            ids.push(pid);
+            let extra = ids
+                .len()
+                .saturating_sub(crate::core::storage::MAX_PERSISTENT_IDS);
+            ids.drain(..extra);
+        }
     }
 }
 
@@ -96,12 +118,12 @@ async fn supervisor_loop(
     event_tx: async_channel::Sender<FcmEvent>,
     token_tx: watch::Sender<Option<String>>,
     mut stop_rx: watch::Receiver<bool>,
-    mut reload_rx: tokio::sync::mpsc::UnboundedReceiver<Option<FcmCredentials>>,
+    mut reload_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
-    let mut persistent_ids = storage.load_persistent_ids();
+    let mut persistent_ids = load_history(&storage);
     let mut backoff_secs: u64 = 2;
 
-    loop {
+    'supervisor: loop {
         if *stop_rx.borrow() {
             break;
         }
@@ -109,7 +131,24 @@ async fn supervisor_loop(
             .send(FcmEvent::StatusChanged(FcmStatus::Connecting))
             .await;
 
-        let stored_creds = storage.load_fcm_credentials().ok().flatten();
+        let (revision, stored_creds) = match storage.load_fcm_credentials() {
+            Ok(creds) => creds,
+            Err(_) => {
+                tracing::error!(
+                    "Could not read encrypted push credentials. Existing file left unchanged."
+                );
+                let _ = token_tx.send(None);
+                let _ = event_tx
+                    .send(FcmEvent::StatusChanged(FcmStatus::Offline))
+                    .await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    Some(()) = reload_rx.recv() => persistent_ids = load_history(&storage),
+                    _ = stop_rx.changed() => return,
+                }
+                continue;
+            }
+        };
         let mut creds_opt = None;
         for attempt in 0..5u32 {
             if *stop_rx.borrow() {
@@ -117,15 +156,18 @@ async fn supervisor_loop(
             }
             match checkin_or_register(stored_creds.clone()).await {
                 Ok((creds, newly_registered)) => {
-                    if newly_registered {
-                        if storage.save_fcm_credentials(&creds).is_err() {
+                    match storage.finish_registration(revision, newly_registered.then_some(&creds))
+                    {
+                        Ok(true) => {}
+                        Ok(false) => continue 'supervisor,
+                        Err(_) => {
                             tracing::error!("Failed to save encrypted FCM credentials");
+                            break;
                         }
                     }
                     let token = creds.fcm_token().to_string();
                     tracing::debug!("FCM token ready: {}", mask(&token));
-                    let _ = token_tx.send(Some(token.clone()));
-                    let _ = event_tx.send(FcmEvent::TokenReady(token)).await;
+                    let _ = token_tx.send(Some(token));
                     creds_opt = Some(creds);
                     break;
                 }
@@ -149,14 +191,12 @@ async fn supervisor_loop(
             let _ = event_tx
                 .send(FcmEvent::StatusChanged(FcmStatus::Offline))
                 .await;
-            tracing::error!("FCM registration failed after 5 attempts; retrying in 60s");
+            let _ = token_tx.send(None);
+            tracing::error!("FCM registration unavailable. Retrying in 60s");
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
-                Some(new_creds) = reload_rx.recv() => {
-                    if let Some(c) = new_creds {
-                        let _ = storage.save_fcm_credentials(&c);
-                    }
-                    persistent_ids = storage.load_persistent_ids();
+                Some(()) = reload_rx.recv() => {
+                    persistent_ids = load_history(&storage);
                     continue;
                 }
                 _ = stop_rx.changed() => {
@@ -187,18 +227,12 @@ async fn supervisor_loop(
                         persistent_id,
                     } => {
                         if let Some(pid) = persistent_id {
-                            if !pid.is_empty() && !persistent_ids.contains(&pid) {
-                                persistent_ids.push(pid);
-                                let _ = storage.save_persistent_ids(&persistent_ids);
-                            }
+                            remember(&storage, &mut persistent_ids, pid);
                         }
                         let _ = event_tx.try_send(FcmEvent::PushReceived(payload));
                     }
                     McsOutput::SkippedPersistentId(pid) => {
-                        if !pid.is_empty() && !persistent_ids.contains(&pid) {
-                            persistent_ids.push(pid);
-                            let _ = storage.save_persistent_ids(&persistent_ids);
-                        }
+                        remember(&storage, &mut persistent_ids, pid);
                     }
                 },
             ));
@@ -211,11 +245,9 @@ async fn supervisor_loop(
                         }
                         break;
                     }
-                    Some(new_creds) = reload_rx.recv() => {
+                    Some(()) = reload_rx.recv() => {
                         tracing::info!("FCM credential reload requested; restarting MCS session");
-                        if let Some(c) = new_creds {
-                            let _ = storage.save_fcm_credentials(&c);
-                        }
+                        let _ = token_tx.send(None);
                         reload_requested = true;
                         let _ = session_stop_tx.send(true);
                     }
@@ -238,7 +270,7 @@ async fn supervisor_loop(
             return;
         }
         if reload_requested {
-            persistent_ids = storage.load_persistent_ids();
+            persistent_ids = load_history(&storage);
             backoff_secs = 2;
             continue;
         }
@@ -249,11 +281,8 @@ async fn supervisor_loop(
         tracing::debug!("Reconnecting to MCS in {backoff_secs}s");
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-            Some(new_creds) = reload_rx.recv() => {
-                if let Some(c) = new_creds {
-                    let _ = storage.save_fcm_credentials(&c);
-                }
-                persistent_ids = storage.load_persistent_ids();
+            Some(()) = reload_rx.recv() => {
+                persistent_ids = load_history(&storage);
                 backoff_secs = 2;
                 continue;
             }

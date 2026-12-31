@@ -43,14 +43,14 @@ pub enum EceError {
 /// Extracts a named parameter from a Web Push header such as `crypto-key` or `encryption`.
 /// Handles `;` and `,` delimiters, arbitrary order, whitespace, and optional quotes.
 pub fn extract_header_param(header: &str, param_name: &str) -> Option<String> {
-    for part in header.split(|c| c == ';' || c == ',') {
+    for part in header.split([';', ',']) {
         let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case(param_name) {
-                let cleaned = v.trim().trim_matches('"').trim();
-                if !cleaned.is_empty() {
-                    return Some(cleaned.to_string());
-                }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case(param_name)
+        {
+            let cleaned = v.trim().trim_matches('"').trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
             }
         }
     }
@@ -163,6 +163,8 @@ fn build_context(receiver_pub: &[u8], sender_pub: &[u8]) -> Vec<u8> {
     ctx
 }
 
+type ContentKeyAndNonce = (Zeroizing<[u8; 16]>, Zeroizing<[u8; 12]>);
+
 fn derive_aesgcm_keys(
     local_sk: &SecretKey,
     remote_pk: &PublicKey,
@@ -170,7 +172,7 @@ fn derive_aesgcm_keys(
     sender_pub: &[u8],
     auth_secret: &[u8],
     salt: &[u8],
-) -> Result<(Zeroizing<[u8; 16]>, Zeroizing<[u8; 12]>), EceError> {
+) -> Result<ContentKeyAndNonce, EceError> {
     let shared = diffie_hellman(local_sk.to_nonzero_scalar(), remote_pk.as_affine());
 
     let hkdf_auth = Hkdf::<Sha256>::new(Some(auth_secret), shared.raw_secret_bytes());

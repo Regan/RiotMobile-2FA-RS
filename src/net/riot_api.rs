@@ -292,16 +292,15 @@ impl RiotApiClient {
         // Apply rotated Set-Cookie values for known SSO cookies
         let mut rotated = Vec::new();
         for val in resp_headers.get_all(reqwest::header::SET_COOKIE) {
-            if let Ok(cookie_str) = val.to_str() {
-                if let Some((pair, _)) = cookie_str.split_once(';').or(Some((cookie_str, ""))) {
-                    if let Some((name, value)) = pair.split_once('=') {
-                        let name = name.trim();
-                        let value = value.trim();
-                        if SSO_COOKIE_NAMES.contains(&name) && !value.is_empty() {
-                            sso_cookies.insert(name.to_string(), value.to_string());
-                            rotated.push(name.to_string());
-                        }
-                    }
+            if let Ok(cookie_str) = val.to_str()
+                && let Some((pair, _)) = cookie_str.split_once(';').or(Some((cookie_str, "")))
+                && let Some((name, value)) = pair.split_once('=')
+            {
+                let name = name.trim();
+                let value = value.trim();
+                if SSO_COOKIE_NAMES.contains(&name) && !value.is_empty() {
+                    sso_cookies.insert(name.to_string(), value.to_string());
+                    rotated.push(name.to_string());
                 }
             }
         }

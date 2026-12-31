@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
@@ -13,6 +15,8 @@ pub const MAX_PERSISTENT_IDS: usize = 256;
 #[derive(Debug, Clone)]
 pub struct AppStorage {
     base_dir: PathBuf,
+    history_lock: Arc<Mutex<()>>,
+    credential_revision: Arc<Mutex<u64>>,
 }
 
 /// Only a successfully opened vault can replace the stored accounts.
@@ -64,13 +68,15 @@ impl AppStorage {
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .context("APPDATA environment variable is not set")?;
-        Ok(Self {
-            base_dir: appdata.join("RiotMobile-2FA-RS"),
-        })
+        Ok(Self::from_dir(appdata.join("RiotMobile-2FA-RS")))
     }
 
     pub fn from_dir(base_dir: PathBuf) -> Self {
-        Self { base_dir }
+        Self {
+            base_dir,
+            history_lock: Arc::default(),
+            credential_revision: Arc::default(),
+        }
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -124,20 +130,50 @@ impl AppStorage {
         })
     }
 
-    pub fn load_fcm_credentials(&self) -> Result<Option<FcmCredentials>> {
+    fn credential_revision(&self) -> Result<std::sync::MutexGuard<'_, u64>> {
+        self.credential_revision
+            .lock()
+            .map_err(|_| anyhow::anyhow!("push credential lock unavailable"))
+    }
+
+    pub(crate) fn load_fcm_credentials(&self) -> Result<(u64, Option<FcmCredentials>)> {
+        let revision = self.credential_revision()?;
         let path = self.fcm_credentials_path();
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        let Some(raw) = read_optional(&path)? else {
+            return Ok((*revision, None));
+        };
         let plain = dpapi::unprotect(&raw)
             .with_context(|| format!("failed to decrypt {}", path.display()))?;
         let creds: FcmCredentials =
             serde_json::from_slice(&plain).context("failed to parse decrypted FCM credentials")?;
-        Ok(Some(creds))
+        Ok((*revision, Some(creds)))
     }
 
     pub fn save_fcm_credentials(&self, creds: &FcmCredentials) -> Result<()> {
+        let mut revision = self.credential_revision()?;
+        self.write_credentials(creds)?;
+        *revision += 1;
+        Ok(())
+    }
+
+    /// A registration started before migration must not overwrite the imported identity.
+    pub(crate) fn finish_registration(
+        &self,
+        expected: u64,
+        fresh: Option<&FcmCredentials>,
+    ) -> Result<bool> {
+        let mut revision = self.credential_revision()?;
+        if *revision != expected {
+            return Ok(false);
+        }
+        if let Some(creds) = fresh {
+            self.write_credentials(creds)?;
+            *revision += 1;
+        }
+        Ok(true)
+    }
+
+    fn write_credentials(&self, creds: &FcmCredentials) -> Result<()> {
         let json = Zeroizing::new(
             serde_json::to_vec(creds).context("failed to serialize FCM credentials")?,
         );
@@ -145,15 +181,26 @@ impl AppStorage {
         atomic_write(&self.fcm_credentials_path(), &encrypted)
     }
 
-    pub fn load_persistent_ids(&self) -> Vec<String> {
-        let path = self.persistent_ids_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Vec::new();
+    pub fn load_persistent_ids(&self) -> Result<Vec<String>> {
+        let Some(raw) = read_optional(&self.persistent_ids_path())? else {
+            return Ok(Vec::new());
         };
-        serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+        serde_json::from_slice(&raw).context("failed to read push history")
     }
 
-    pub fn save_persistent_ids(&self, ids: &[String]) -> Result<()> {
+    /// Serialize imports and listener writes across clones of the same storage.
+    pub fn merge_persistent_ids(&self, incoming: &[String]) -> Result<Vec<String>> {
+        let _guard = self
+            .history_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("push history lock unavailable"))?;
+        let existing = self.load_persistent_ids()?;
+        let merged = union_persistent_ids(&existing, incoming);
+        self.save_persistent_ids(&merged)?;
+        Ok(merged)
+    }
+
+    fn save_persistent_ids(&self, ids: &[String]) -> Result<()> {
         let start = ids.len().saturating_sub(MAX_PERSISTENT_IDS);
         let trimmed = &ids[start..];
         let json = serde_json::to_vec(trimmed).context("failed to serialize persistent IDs")?;
@@ -174,6 +221,19 @@ impl AppStorage {
         atomic_write(&self.settings_path(), &json)?;
         Ok(settings)
     }
+}
+
+/// Unions two `persistent_ids` lists (deduplicated, preserving order, capped at `MAX_PERSISTENT_IDS`).
+pub fn union_persistent_ids(existing: &[String], incoming: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+    for id in existing.iter().chain(incoming.iter()) {
+        if !id.is_empty() && seen.insert(id.clone()) {
+            merged.push(id.clone());
+        }
+    }
+    let start = merged.len().saturating_sub(MAX_PERSISTENT_IDS);
+    merged[start..].to_vec()
 }
 
 /// Writes `bytes` to a sibling temp file, fsyncs, and atomically replaces `target`.
@@ -342,12 +402,53 @@ mod tests {
     }
 
     #[test]
+    fn imported_credentials_win_over_in_flight_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStorage::from_dir(dir.path().into());
+        let listener = store.clone();
+        let (revision, current) = listener.load_fcm_credentials().unwrap();
+        assert!(current.is_none());
+        let mut creds: FcmCredentials = serde_json::from_value(serde_json::json!({
+            "gcm": {"token":"", "app_id":"", "android_id":"", "security_token":""},
+            "keys": {"public":"", "private":"", "secret":""},
+            "fcm": {"registration":{"token":"imported"}}
+        }))
+        .unwrap();
+        store.save_fcm_credentials(&creds).unwrap();
+        creds.fcm.registration.token = "stale".into();
+        assert!(
+            !listener
+                .finish_registration(revision, Some(&creds))
+                .unwrap()
+        );
+        assert_eq!(
+            store.load_fcm_credentials().unwrap().1.unwrap().fcm_token(),
+            "imported"
+        );
+    }
+
+    #[test]
+    fn history_merges_do_not_overwrite_imports_or_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AppStorage::from_dir(dir.path().into());
+        let listener = store.clone();
+        store.merge_persistent_ids(&["imported".into()]).unwrap();
+        assert_eq!(
+            listener.merge_persistent_ids(&["next".into()]).unwrap(),
+            ["imported", "next"]
+        );
+        fs::write(store.persistent_ids_path(), b"bad").unwrap();
+        assert!(listener.merge_persistent_ids(&["new".into()]).is_err());
+        assert_eq!(fs::read(store.persistent_ids_path()).unwrap(), b"bad");
+    }
+
+    #[test]
     fn persistent_ids_trimmed_to_256() {
         let dir = TempDir::new().unwrap();
         let storage = AppStorage::from_dir(dir.path().to_path_buf());
         let ids: Vec<String> = (0..300).map(|i| format!("pid-{i}")).collect();
         storage.save_persistent_ids(&ids).unwrap();
-        let loaded = storage.load_persistent_ids();
+        let loaded = storage.load_persistent_ids().unwrap();
         assert_eq!(loaded.len(), MAX_PERSISTENT_IDS);
         assert_eq!(loaded.first().unwrap(), "pid-44");
         assert_eq!(loaded.last().unwrap(), "pid-299");

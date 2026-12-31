@@ -130,9 +130,23 @@ All data is stored under `%APPDATA%\RiotMobile-2FA-RS\` and written atomically (
 
 - **No plaintext secrets on disk:** DPAPI ties encryption to your Windows user profile (`CRYPTPROTECT_UI_FORBIDDEN`) with application-scoped entropy.
 - **Memory hygiene:** Decrypted JSON buffers and sensitive material are wrapped in `zeroize::Zeroizing`.
-- **Safe updates:** Downloaded release binaries are verified against the published `.sha256` checksum before swapping.
+- When a release includes a matching `.sha256` file, the updater stops if it cannot read or verify the checksum. Releases without a checksum skip verification.
 
 ---
+
+## Architecture
+
+The Windows entry point in `src/main.rs` creates the runtime, opens the vault, and passes the live dependencies to GPUI.
+
+| Module | Responsibility |
+| --- | --- |
+| `core` | Account models, TOTP, import planning, serialization, and encrypted storage |
+| `services` | Account edits, session refresh, login, QR requests, push repair, migration, and staged updates |
+| `net` | HTTP clients, browser integration, push transport, and release downloads |
+| `platform` | Native Windows integration |
+| `ui` | GPUI views, input, dialogs, and background task coordination |
+
+Account keys exist only while a vault is open. Each key combines an ID with a revision. Background tasks return their original key so `Accounts` can reject results for removed or edited rows. A new seed gets a new ID. Import previews also record the vault generation because their plans refer to list positions. Keys and revisions never enter the encrypted file or share codes.
 
 ## Building from Source
 
@@ -144,8 +158,11 @@ All data is stored under `%APPDATA%\RiotMobile-2FA-RS\` and written atomically (
 ### Build &amp; Test
 
 ```powershell
-# Run unit tests (TOTP, DPAPI, vault, importer, share codes, ECE decryption, RSO, updater)
-cargo test --lib
+# Run the Windows CI checks. Tests use DPAPI and local HTTP servers.
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo check --locked --all-targets
 
 # Build optimized release binary
 cargo build --release --locked
