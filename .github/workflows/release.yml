@@ -57,6 +57,7 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: RiotMobile-2FA-RS ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
+          body_path: ${{ hashFiles(format('.github/releases/{0}.md', inputs.tag || github.ref_name)) && format('.github/releases/{0}.md', inputs.tag || github.ref_name) || '' }}
           files: |
             dist/RiotMobile-2FA-RS.exe
             dist/RiotMobile-2FA-RS.exe.sha256
