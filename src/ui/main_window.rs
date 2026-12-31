@@ -2299,6 +2299,7 @@ impl MainWindow {
         let seed_for_hover = norm_seed.clone();
         let seed_for_pin = norm_seed.clone();
         let seed_for_menu = norm_seed.clone();
+        let code_for_pin_copy = raw_code.clone();
         let code_for_copy = raw_code.clone();
 
         let acc_for_view = acc.clone();
@@ -2455,6 +2456,14 @@ impl MainWindow {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.pinned_code_seeds.remove(&seed_for_pin) {
                                     this.pinned_code_seeds.insert(seed_for_pin.clone());
+                                    if code_for_pin_copy != "ERROR"
+                                        && code_for_pin_copy != "------"
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code_for_pin_copy.clone(),
+                                        ));
+                                        this.show_toast("Copied to clipboard", cx);
+                                    }
                                 }
                                 cx.notify();
                             }))
