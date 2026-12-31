@@ -10,6 +10,7 @@ use crate::core::legacy_import::{
 use crate::core::models::Account;
 use crate::net::updater::UpdateInfo;
 use crate::ui::main_window::MainWindow;
+use crate::ui::scrollbar::vertical_scrollbar;
 use crate::ui::theme;
 use crate::version::VERSION;
 
@@ -295,12 +296,23 @@ fn render_import_modal(
                     .into_any_element()
             } else {
                 div()
-                    .id("import-diff-scroll")
-                    .max_h(px(172.0))
-                    .overflow_y_scroll()
                     .flex()
-                    .flex_col()
-                    .children(state.plan_rows.iter().enumerate().map(|(i, row)| {
+                    .w_full()
+                    .max_h(px(172.0))
+                    .child(
+                        div()
+                            .id("import-diff-scroll")
+                            .track_scroll(&win.import_scroll_state.handle)
+                            .on_scroll_wheel(|_, window, _| {
+                                window.refresh();
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(172.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(state.plan_rows.iter().enumerate().map(|(i, row)| {
                         let (badge_txt, badge_bg, badge_bd, badge_col) = match &row.kind {
                             ImportMatchKind::New => (
                                 "+ Add",
@@ -413,6 +425,11 @@ fn render_import_modal(
                                     }),
                             )
                     }))
+                    )
+                    .child(vertical_scrollbar(
+                        "import-diff-scrollbar",
+                        &win.import_scroll_state,
+                    ))
                     .into_any_element()
             };
 

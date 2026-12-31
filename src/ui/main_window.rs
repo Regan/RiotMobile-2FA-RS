@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    ClipboardItem, Context, Entity, Focusable, Render, ScrollHandle, Window, WindowControlArea,
-    div, prelude::*, px,
+    ClipboardItem, Context, Entity, Focusable, Render, Window, WindowControlArea, div, prelude::*,
+    px,
 };
 
 use crate::core::auth_totp::{
@@ -38,6 +38,7 @@ use crate::ui::modals::{
     build_qr_account_choices, render_modal_overlay,
 };
 use crate::ui::qr_scanner_window::QrScannerWindow;
+use crate::ui::scrollbar::{ScrollbarState, vertical_scrollbar};
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
 
@@ -70,7 +71,8 @@ pub struct MainWindow {
     pub share_code_input: Entity<TextInput>,
     pub manual_name_input: Entity<TextInput>,
     pub manual_seed_input: Entity<TextInput>,
-    scroll_handle: ScrollHandle,
+    scroll_state: ScrollbarState,
+    pub import_scroll_state: ScrollbarState,
     filter_query: String,
     hovered_code_seed: Option<String>,
     pinned_code_seeds: HashSet<String>,
@@ -246,7 +248,8 @@ impl MainWindow {
             share_code_input,
             manual_name_input,
             manual_seed_input,
-            scroll_handle: ScrollHandle::new(),
+            scroll_state: ScrollbarState::new(),
+            import_scroll_state: ScrollbarState::new(),
             filter_query: String::new(),
             hovered_code_seed: None,
             pinned_code_seeds: HashSet::new(),
@@ -1531,54 +1534,71 @@ impl Render for MainWindow {
                         ),
                 )
             })
-            // 3. Vertically Scrollable Account Card Stack
+            // 3. Vertically Scrollable Account Card Stack + Visible Slim Scrollbar
             .child(
                 div()
-                    .id("accounts-scroll")
-                    .track_scroll(&self.scroll_handle)
+                    .flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(12.0))
+                    .w_full()
+                    .pl(px(12.0))
+                    .pr(px(4.0))
                     .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .when(self.accounts.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .py(px(90.0))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("accounts-scroll")
+                            .track_scroll(&self.scroll_state.handle)
+                            .on_scroll_wheel(|_, window, _| {
+                                window.refresh();
+                            })
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when(self.accounts.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme::subtext())
-                                        .child("No accounts yet"),
+                                        .py(px(90.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(theme::subtext())
+                                                .child("No accounts yet"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::muted())
+                                                .child("Click + Add to sign in, or Import below"),
+                                        ),
                                 )
-                                .child(
+                            })
+                            .when(!self.accounts.is_empty() && !has_filtered, |el| {
+                                el.child(
                                     div()
+                                        .py(px(80.0))
+                                        .flex()
+                                        .justify_center()
                                         .text_xs()
                                         .text_color(theme::muted())
-                                        .child("Click + Add to sign in, or Import below"),
-                                ),
-                        )
-                    })
-                    .when(!self.accounts.is_empty() && !has_filtered, |el| {
-                        el.child(
-                            div()
-                                .py(px(80.0))
-                                .flex()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(theme::muted())
-                                .child("No matching accounts"),
-                        )
-                    })
-                    .children(card_elements),
+                                        .child("No matching accounts"),
+                                )
+                            })
+                            .children(card_elements),
+                    )
+                    .child(vertical_scrollbar(
+                        "accounts-scrollbar",
+                        &self.scroll_state,
+                    )),
             )
             // 4. Pinned Bottom Dock
             .child(
