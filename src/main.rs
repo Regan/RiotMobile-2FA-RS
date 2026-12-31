@@ -15,6 +15,7 @@ use riot_mobile_2fa_rs::core::debug_log;
 use riot_mobile_2fa_rs::core::storage::AppStorage;
 use riot_mobile_2fa_rs::net::fcm::FcmServiceHandle;
 use riot_mobile_2fa_rs::net::riot_api::RiotApiClient;
+use riot_mobile_2fa_rs::platform::autostart::is_autostart_enabled;
 use riot_mobile_2fa_rs::platform::notifications::show_toast_notification;
 use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
@@ -22,7 +23,7 @@ use riot_mobile_2fa_rs::platform::single_instance::{
 use riot_mobile_2fa_rs::platform::window_ext::{
     hide_window, hwnd_from_gpui_window, set_app_user_model_id,
 };
-use riot_mobile_2fa_rs::ui::main_window::{AppCommand, MainWindow};
+use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow};
 use riot_mobile_2fa_rs::ui::theme::{MAIN_WIN_H, MAIN_WIN_W, load_embedded_icon_rgba};
 use riot_mobile_2fa_rs::version::{APP_NAME, APP_USER_MODEL_ID};
 
@@ -32,6 +33,8 @@ actions!(
         TrayShow,
         TrayScanQr,
         TrayImportLegacy,
+        TraySettings,
+        TrayToggleAutostart,
         TrayOpenDebugLog,
         TrayQuit
     ]
@@ -41,6 +44,7 @@ fn main() {
     set_app_user_model_id(APP_USER_MODEL_ID);
 
     let force_debug = std::env::args().any(|a| a == "--debug");
+    let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
     let storage = AppStorage::new_default().expect("failed to resolve %APPDATA%");
     let debug_enabled = debug_log::init(storage.debug_log_path(), force_debug);
 
@@ -76,7 +80,7 @@ fn main() {
         }
     });
 
-    let window_visible = Arc::new(AtomicBool::new(true));
+    let window_visible = Arc::new(AtomicBool::new(!start_minimized));
     let storage_for_app = storage.clone();
     let fcm_for_app = fcm.clone();
 
@@ -97,6 +101,14 @@ fn main() {
         cx.on_action(move |_: &TrayImportLegacy, _cx| {
             let _ = tx_imp.try_send(AppCommand::OpenImportLegacy);
         });
+        let tx_set = cmd_tx.clone();
+        cx.on_action(move |_: &TraySettings, _cx| {
+            let _ = tx_set.try_send(AppCommand::OpenSettings);
+        });
+        let tx_auto = cmd_tx.clone();
+        cx.on_action(move |_: &TrayToggleAutostart, _cx| {
+            let _ = tx_auto.try_send(AppCommand::ToggleAutostart);
+        });
         let tx_log = cmd_tx.clone();
         cx.on_action(move |_: &TrayOpenDebugLog, _cx| {
             let _ = tx_log.try_send(AppCommand::OpenDebugLog);
@@ -106,12 +118,9 @@ fn main() {
             let _ = tx_quit.try_send(AppCommand::QuitApp);
         });
 
-        // Build native Windows system tray icon (`Shell_NotifyIconW`)
+        // Build native Windows system tray icon (`Shell_NotifyIconW`) and store in GPUI Global
         let tray_opt = build_tray(cx, debug_enabled);
-        // Keep the Tray handle alive for the entire process lifetime
-        if let Some(tray) = tray_opt {
-            Box::leak(Box::new(tray));
-        }
+        cx.set_global(GlobalTray(tray_opt));
 
         // Fixed-size 420x520 Tray Companion window positioned in DPI-aware GPUI logical coords
         let bounds = if let Some(display) = cx.primary_display() {
@@ -134,8 +143,8 @@ fn main() {
             }),
             is_resizable: false,
             is_minimizable: true,
-            focus: true,
-            show: true,
+            focus: !start_minimized,
+            show: !start_minimized,
             ..Default::default()
         };
 
@@ -179,7 +188,9 @@ fn main() {
         })
         .detach_and_log_err(cx);
 
-        cx.activate(true);
+        if !start_minimized {
+            cx.activate(true);
+        }
     });
 
     // Clean shutdown
@@ -197,10 +208,18 @@ fn build_tray(cx: &mut App, debug_enabled: bool) -> Option<Tray> {
         .tooltip(APP_NAME)
         .on_activate(TrayShow)
         .menu(move |_cx| {
+            let autostart_label = if is_autostart_enabled() {
+                "✓ Start with Windows"
+            } else {
+                "Start with Windows"
+            };
             let mut items = vec![
                 MenuItem::action("Show", TrayShow),
                 MenuItem::action("Scan QR Code", TrayScanQr),
                 MenuItem::action("Import from Riot2FA…", TrayImportLegacy),
+                MenuItem::separator(),
+                MenuItem::action(autostart_label, TrayToggleAutostart),
+                MenuItem::action("Settings…", TraySettings),
             ];
             if debug_enabled {
                 items.push(MenuItem::action("Open debug log", TrayOpenDebugLog));

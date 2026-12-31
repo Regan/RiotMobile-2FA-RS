@@ -89,6 +89,11 @@ pub enum ActiveModal {
         message: String,
         is_warning: bool,
     },
+    Settings {
+        autostart: bool,
+        auto_remember: bool,
+        checking_update: bool,
+    },
     Update(UpdateModalState),
 }
 
@@ -126,6 +131,12 @@ pub fn render_modal_overlay(
             message,
             is_warning,
         } => render_notice_modal(title, message, *is_warning, cx).into_any_element(),
+        ActiveModal::Settings {
+            autostart,
+            auto_remember,
+            checking_update,
+        } => render_settings_modal(*autostart, *auto_remember, *checking_update, win, cx)
+            .into_any_element(),
         ActiveModal::Update(state) => render_update_modal(state, cx).into_any_element(),
     };
 
@@ -1160,6 +1171,180 @@ fn render_notice_modal(
                     .child(primary_btn(
                         "notice-ok",
                         "OK",
+                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
+                    )),
+            ),
+    )
+}
+
+fn render_settings_modal(
+    autostart: bool,
+    auto_remember: bool,
+    checking_update: bool,
+    win: &MainWindow,
+    cx: &mut Context<MainWindow>,
+) -> impl IntoElement {
+    let checkbox_row = |id: &'static str,
+                        checked: bool,
+                        title: &'static str,
+                        subtitle: &'static str,
+                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+        div()
+            .id(id)
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(theme::card_bg())
+            .border_1()
+            .border_color(theme::border())
+            .cursor_pointer()
+            .hover(|s| s.border_color(theme::border_strong()))
+            .on_click(move |ev, window, cx| on_click(ev, window, cx))
+            .child(
+                div()
+                    .w(px(15.0))
+                    .h(px(15.0))
+                    .mt(px(1.0))
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(if checked {
+                        theme::accent()
+                    } else {
+                        theme::border_strong()
+                    })
+                    .bg(if checked {
+                        theme::btn_primary_bg()
+                    } else {
+                        theme::win_bg()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.0))
+                    .text_color(theme::accent())
+                    .flex_none()
+                    .child(if checked { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(10.0))
+                            .text_color(theme::muted())
+                            .child(subtitle),
+                    ),
+            )
+    };
+
+    let vault_dir = win.vault_dir_display();
+
+    modal_shell("SETTINGS", cx).child(
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .w_full()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .child(checkbox_row(
+                "set-autostart",
+                autostart,
+                "Start with Windows (minimized to tray)",
+                "Automatically launch RiotMobile-2FA-RS at Windows sign-in so push approvals are always ready.",
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_autostart(cx);
+                })),
+            ))
+            .child(checkbox_row(
+                "set-rememberme",
+                auto_remember,
+                "Auto-tick \"Stay signed in\" on Riot login",
+                "Keeps your QR sign-in session long-lived when adding accounts via browser.",
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_auto_rememberme(cx);
+                })),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::card_bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme::muted())
+                            .child("ENCRYPTED VAULT FOLDER"),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(theme::subtext())
+                            .truncate()
+                            .child(vault_dir),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .pt(px(2.0))
+                            .child(secondary_btn(
+                                "set-open-vault",
+                                "Open folder",
+                                cx.listener(|this, _, _, _| {
+                                    this.open_vault_folder();
+                                }),
+                            ))
+                            .child(secondary_btn(
+                                "set-check-upd",
+                                if checking_update {
+                                    "Checking…"
+                                } else {
+                                    "Check updates"
+                                },
+                                cx.listener(|this, _, window, cx| {
+                                    this.manual_check_for_update(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted())
+                            .child(format!("RiotMobile-2FA-RS v{VERSION}")),
+                    )
+                    .child(primary_btn(
+                        "set-done",
+                        "Done",
                         cx.listener(|this, _, _, cx| this.close_modal(cx)),
                     )),
             ),

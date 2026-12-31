@@ -27,6 +27,7 @@ use crate::net::riot_api::{
     riot_id_from_user,
 };
 use crate::net::updater::{check_for_update, download_update, launch_swap};
+use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::notifications::show_toast_notification;
 use crate::platform::window_ext::{hide_window, hwnd_from_gpui_window, show_and_focus_window};
 use crate::ui::countdown_ring::countdown_ring;
@@ -44,11 +45,17 @@ use crate::ui::theme;
 
 const PUSH_TTL_SECS: i64 = 180;
 
+/// Global handle to the native Windows system tray so settings toggles refresh the tray menu live.
+pub struct GlobalTray(pub Option<gpui_tray::Tray>);
+impl gpui::Global for GlobalTray {}
+
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     ShowMainWindow,
     StartQrScan,
     OpenImportLegacy,
+    OpenSettings,
+    ToggleAutostart,
     OpenDebugLog,
     QuitApp,
 }
@@ -346,6 +353,13 @@ impl MainWindow {
             AppCommand::OpenImportLegacy => {
                 self.restore_from_tray(window, cx);
                 self.open_import_modal(ImportTab::Legacy, window, cx);
+            }
+            AppCommand::OpenSettings => {
+                self.restore_from_tray(window, cx);
+                self.open_settings_modal(cx);
+            }
+            AppCommand::ToggleAutostart => {
+                self.toggle_autostart(cx);
             }
             AppCommand::OpenDebugLog => {
                 if let Some(path) = crate::core::debug_log::log_file_path() {
@@ -1155,6 +1169,115 @@ impl MainWindow {
     }
 
     // -------------------------------------------------------------------------
+    // Settings & Windows Auto-Start
+    // -------------------------------------------------------------------------
+
+    pub fn vault_dir_display(&self) -> String {
+        self.storage.base_dir().display().to_string()
+    }
+
+    pub fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.open_menu_seed = None;
+        self.modal = Some(ActiveModal::Settings {
+            autostart: is_autostart_enabled(),
+            auto_remember: self.settings.auto_tick_rememberme,
+            checking_update: false,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let next = !is_autostart_enabled();
+        match set_autostart_enabled(next) {
+            Ok(()) => {
+                if let Some(ActiveModal::Settings { autostart, .. }) = self.modal.as_mut() {
+                    *autostart = next;
+                }
+                if let Some(tray) = cx
+                    .try_global::<GlobalTray>()
+                    .and_then(|g| g.0.clone())
+                {
+                    let _ = tray.refresh_menu(cx);
+                }
+                self.show_toast(
+                    if next {
+                        "Auto-start with Windows enabled"
+                    } else {
+                        "Auto-start with Windows disabled"
+                    },
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.modal = Some(ActiveModal::Error {
+                    title: "Auto-Start Failed".to_string(),
+                    message: "Could not update the Windows startup registry entry.".to_string(),
+                    details: describe_error(&err),
+                    expanded: false,
+                    copied: false,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_auto_rememberme(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_tick_rememberme = !self.settings.auto_tick_rememberme;
+        let _ = self.storage.save_settings(&self.settings);
+        if let Some(ActiveModal::Settings { auto_remember, .. }) = self.modal.as_mut() {
+            *auto_remember = self.settings.auto_tick_rememberme;
+        }
+        cx.notify();
+    }
+
+    pub fn open_vault_folder(&self) {
+        let _ = std::fs::create_dir_all(self.storage.base_dir());
+        let _ = open::that(self.storage.base_dir());
+    }
+
+    pub fn manual_check_for_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Settings {
+            checking_update, ..
+        }) = self.modal.as_mut()
+        {
+            if *checking_update {
+                return;
+            }
+            *checking_update = true;
+            cx.notify();
+        }
+        let rt = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let maybe_info = rt
+                .spawn(async move { check_for_update().await })
+                .await
+                .ok()
+                .flatten();
+            let _ = this.update(cx, |view, cx| {
+                if let Some(info) = maybe_info {
+                    view.modal = Some(ActiveModal::Update(UpdateModalState {
+                        info,
+                        downloading: false,
+                        done_bytes: 0,
+                        total_bytes: 0,
+                        cancel_flag: Arc::new(AtomicBool::new(false)),
+                    }));
+                } else {
+                    if let Some(ActiveModal::Settings {
+                        checking_update, ..
+                    }) = view.modal.as_mut()
+                    {
+                        *checking_update = false;
+                    }
+                    view.show_toast("You're on the latest version", cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -------------------------------------------------------------------------
     // Auto-Updater Actions
     // -------------------------------------------------------------------------
 
@@ -1621,9 +1744,36 @@ impl Render for MainWindow {
                     .flex_none()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::muted())
-                            .child(format!("DPAPI · {} account(s)", self.accounts.len())),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("dock-settings")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme::btn_bg())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(theme::subtext())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_modal(cx);
+                                    }))
+                                    .child("⚙"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted())
+                                    .child(format!("DPAPI · {}", self.accounts.len())),
+                            ),
                     )
                     .child(
                         div()
