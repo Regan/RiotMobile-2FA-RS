@@ -1,9 +1,13 @@
-//! Zero-bundle Riot login via the user's installed Edge / Chrome / Brave browser
-//! and native Rust Chrome DevTools Protocol (CDP) cookie polling.
+//! Zero-bundle Riot login via the user's installed Chrome / Edge / Brave browser
+//! and passive browser-level Chrome DevTools Protocol (CDP) cookie polling.
 //!
-//! Never passes `--enable-automation` and never enables `Runtime.enable`.
-//! The user signs in interactively (including any CAPTCHA / email 2FA); we only
-//! observe the browser cookie jar over CDP until `ssid` + `a12l-csrf-prod` appear.
+//! Launches a normal browser window (never `--app=`, never `--enable-automation`)
+//! with `--disable-blink-features=AutomationControlled`, and NEVER attaches a CDP
+//! session to any page target (no `Target.attachToTarget`, no `Page.enable`, no
+//! `Runtime.enable`, no `Page.addScriptToEvaluateOnNewDocument`, and no JS
+//! injection). The user signs in interactively (including any CAPTCHA / 2FA);
+//! we only observe browser-level `Storage.getCookies` until `ssid` +
+//! `a12l-csrf-prod` appear.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,23 +28,6 @@ use crate::net::riot_api::SSO_COOKIE_NAMES;
 
 const RIOT_ACCOUNT_URL: &str = "https://account.riotgames.com/";
 
-// Same minimal, non-invasive `#rememberme` checkbox script as reference `patchright_login.py`.
-const REMEMBER_ME_JS: &str = r#"
-(() => {
-  if (window.top !== window || window.__rso_remember) return;
-  window.__rso_remember = true;
-  let tries = 0;
-  const timer = setInterval(() => {
-    if (tries >= 40) return clearInterval(timer);
-    const el = document.getElementById('rememberme');
-    if (!el || el.checked) return;
-    if (el.closest('[data-testid="mfa-rememberme-checkbox"]')) return;
-    tries++;
-    el.click();
-  }, 500);
-})();
-"#;
-
 #[derive(Debug, Clone)]
 pub struct CapturedLoginSession {
     pub cookies: HashMap<String, String>,
@@ -57,7 +44,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Discovers an installed Chromium-based browser on Windows (Edge -> Chrome -> Brave).
+/// Discovers an installed Chromium-based browser on Windows (Chrome -> Edge -> Brave).
 pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(p);
@@ -66,8 +53,8 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
         }
     }
 
-    // 1. Check Windows App Paths registry keys
-    for exe in ["msedge.exe", "chrome.exe", "brave.exe"] {
+    // 1. Check Windows App Paths registry keys (prefer Chrome first to avoid Edge tracking rules)
+    for exe in ["chrome.exe", "msedge.exe", "brave.exe"] {
         if let Some(path) = query_app_path_registry(exe) {
             if path.is_file() {
                 return Some(path);
@@ -81,11 +68,11 @@ pub fn find_chromium_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
 
     let candidates = [
-        (pfx86.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
-        (pf.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
         (pf.as_deref(), r"Google\Chrome\Application\chrome.exe"),
         (pfx86.as_deref(), r"Google\Chrome\Application\chrome.exe"),
         (local.as_deref(), r"Google\Chrome\Application\chrome.exe"),
+        (pfx86.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
+        (pf.as_deref(), r"Microsoft\Edge\Application\msedge.exe"),
         (pf.as_deref(), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         (local.as_deref(), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
     ];
@@ -131,18 +118,18 @@ fn query_app_path_registry(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Launches the user's browser in an isolated profile and polls CDP `Storage.getCookies`
-/// until Riot authentication completes or the window is closed / cancelled / timed out.
+/// Launches the user's browser as a normal window in an isolated profile and polls
+/// browser-level CDP `Storage.getCookies` until Riot authentication completes or
+/// the window is closed / cancelled / timed out.
 pub async fn capture_riot_login(
     custom_browser_path: Option<&str>,
-    auto_tick_rememberme: bool,
     cancelled: Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<Option<CapturedLoginSession>> {
     let browser = find_chromium_browser(custom_browser_path).ok_or_else(|| {
         anyhow!(
-            "Could not find Microsoft Edge, Google Chrome, or Brave on this PC. \
-             Install Edge/Chrome or set `custom_browser_path` in settings.json."
+            "Could not find Google Chrome, Microsoft Edge, or Brave on this PC. \
+             Install Chrome/Edge or set `custom_browser_path` in settings.json."
         )
     })?;
 
@@ -153,15 +140,14 @@ pub async fn capture_riot_login(
     std::fs::create_dir_all(&temp_dir).context("failed to create temporary browser profile")?;
     let _temp_guard = TempDirGuard(temp_dir.clone());
 
-    tracing::debug!("Launching login browser: {}", browser.display());
+    tracing::info!("Launching normal login browser: {}", browser.display());
     let mut child = Command::new(&browser)
         .arg(format!("--user-data-dir={}", temp_dir.display()))
         .arg("--remote-debugging-port=0")
+        .arg("--disable-blink-features=AutomationControlled")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
-        .arg("--disable-sync")
-        .arg("--window-size=520,760")
-        .arg(format!("--app={RIOT_ACCOUNT_URL}"))
+        .arg(RIOT_ACCOUNT_URL)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to launch browser {}", browser.display()))?;
@@ -174,64 +160,16 @@ pub async fn capture_riot_login(
         return Ok(None);
     };
 
-    tracing::debug!("Connected to browser CDP endpoint");
+    tracing::debug!("Connected to browser-level CDP endpoint (no page attachment)");
     let (mut ws, _) = connect_async(&ws_url)
         .await
         .context("failed to connect to browser CDP WebSocket")?;
 
     let mut next_id: u64 = 1;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut seen_page = false;
 
-    // Optionally attach to the page target to auto-tick `#rememberme` (without Runtime.enable!)
-    if auto_tick_rememberme {
-        if let Ok(resp) = cdp_call(&mut ws, &mut next_id, "Target.getTargets", json!({}), None).await {
-            if let Some(target_id) = resp
-                .pointer("/result/targetInfos")
-                .and_then(Value::as_array)
-                .and_then(|arr| {
-                    arr.iter().find(|t| {
-                        t.get("type").and_then(Value::as_str) == Some("page")
-                    })
-                })
-                .and_then(|t| t.get("targetId").and_then(Value::as_str))
-            {
-                if let Ok(attach) = cdp_call(
-                    &mut ws,
-                    &mut next_id,
-                    "Target.attachToTarget",
-                    json!({ "targetId": target_id, "flatten": true }),
-                    None,
-                )
-                .await
-                {
-                    if let Some(sid) = attach
-                        .pointer("/result/sessionId")
-                        .and_then(Value::as_str)
-                    {
-                        let _ = cdp_call(&mut ws, &mut next_id, "Page.enable", json!({}), Some(sid)).await;
-                        let _ = cdp_call(
-                            &mut ws,
-                            &mut next_id,
-                            "Page.addScriptToEvaluateOnNewDocument",
-                            json!({ "source": REMEMBER_ME_JS }),
-                            Some(sid),
-                        )
-                        .await;
-                        // Reload or navigate once so the script runs cleanly on the login page
-                        let _ = cdp_call(
-                            &mut ws,
-                            &mut next_id,
-                            "Page.navigate",
-                            json!({ "url": RIOT_ACCOUNT_URL }),
-                            Some(sid),
-                        )
-                        .await;
-                    }
-                }
-            }
-        }
-    }
-
-    let deadline = Instant::now() + timeout;
     let result = loop {
         tokio::time::sleep(Duration::from_millis(1200)).await;
 
@@ -244,8 +182,8 @@ pub async fn capture_riot_login(
             break Ok(None);
         }
 
-        // Check if any page target is still open (handles Edge background processes)
-        let targets_resp = match cdp_call(&mut ws, &mut next_id, "Target.getTargets", json!({}), None).await {
+        // Check if any page target is still open (browser-level only, no target attach)
+        let targets_resp = match cdp_call(&mut ws, &mut next_id, "Target.getTargets", json!({})).await {
             Ok(v) => v,
             Err(_) => break Ok(None),
         };
@@ -256,12 +194,14 @@ pub async fn capture_riot_login(
                 arr.iter()
                     .any(|t| t.get("type").and_then(Value::as_str) == Some("page"))
             });
-        if !has_page {
+        if has_page {
+            seen_page = true;
+        } else if seen_page || started.elapsed() >= Duration::from_secs(6) {
             break Ok(None);
         }
 
-        // Poll cookies directly from browser storage (never touches the DOM)
-        let cookies_resp = match cdp_call(&mut ws, &mut next_id, "Storage.getCookies", json!({}), None).await {
+        // Poll cookies directly from browser storage (never attaches to or touches the page)
+        let cookies_resp = match cdp_call(&mut ws, &mut next_id, "Storage.getCookies", json!({})).await {
             Ok(v) => v,
             Err(_) => continue,
         };
@@ -294,7 +234,7 @@ pub async fn capture_riot_login(
     };
 
     // Cleanly close browser
-    let _ = cdp_call(&mut ws, &mut next_id, "Browser.close", json!({}), None).await;
+    let _ = cdp_call(&mut ws, &mut next_id, "Browser.close", json!({})).await;
     let _ = ws.close(None).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
     let _ = child.kill().await;
@@ -342,7 +282,6 @@ async fn cdp_call<S>(
     next_id: &mut u64,
     method: &str,
     params: Value,
-    session_id: Option<&str>,
 ) -> Result<Value>
 where
     S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
@@ -352,14 +291,11 @@ where
     let id = *next_id;
     *next_id += 1;
 
-    let mut req = json!({
+    let req = json!({
         "id": id,
         "method": method,
         "params": params,
     });
-    if let Some(sid) = session_id {
-        req["sessionId"] = Value::String(sid.to_string());
-    }
 
     ws.send(Message::Text(req.to_string().into())).await?;
 
@@ -425,4 +361,30 @@ fn cookie_expiry(cookies: &[Value], host: &str, name: &str) -> Option<i64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_domain_matching_and_specificity() {
+        let cookies = vec![
+            json!({ "domain": ".riotgames.com", "name": "shared", "value": "broad", "expires": 1900000000.0 }),
+            json!({ "domain": "account.riotgames.com", "name": "shared", "value": "specific", "expires": 1900000000.0 }),
+            json!({ "domain": ".auth.riotgames.com", "name": "ssid", "value": "tok123", "expires": 1900000000.0 }),
+            json!({ "domain": "evilriotgames.com", "name": "ssid", "value": "bad", "expires": 1900000000.0 }),
+        ];
+
+        let acc = jar_for_host(&cookies, "account.riotgames.com");
+        assert_eq!(acc.get("shared").map(String::as_str), Some("specific"));
+        assert!(!acc.contains_key("ssid"));
+
+        let auth = jar_for_host(&cookies, "auth.riotgames.com");
+        assert_eq!(auth.get("ssid").map(String::as_str), Some("tok123"));
+        assert_eq!(
+            cookie_expiry(&cookies, "auth.riotgames.com", "ssid"),
+            Some(1900000000)
+        );
+    }
 }

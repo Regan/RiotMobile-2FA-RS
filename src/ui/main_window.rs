@@ -464,19 +464,21 @@ impl MainWindow {
         }
         self.login_busy = true;
         self.open_menu_seed = None;
-        self.show_toast("Browser opened — sign in there to add your account", cx);
+        self.show_toast(
+            "Browser opened — check \"Stay signed in\" and sign into Riot",
+            cx,
+        );
 
         let api = self.api.clone();
         let fcm = self.fcm.clone();
         let rt = self.runtime.clone();
         let custom_browser = self.settings.custom_browser_path.clone();
-        let auto_remember = self.settings.auto_tick_rememberme;
         let cancel = Arc::new(AtomicBool::new(false));
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rt
                 .spawn(async move {
-                    run_riot_login_pipeline(api, fcm, custom_browser, auto_remember, cancel).await
+                    run_riot_login_pipeline(api, fcm, custom_browser, cancel).await
                 })
                 .await;
 
@@ -1180,7 +1182,6 @@ impl MainWindow {
         self.open_menu_seed = None;
         self.modal = Some(ActiveModal::Settings {
             autostart: is_autostart_enabled(),
-            auto_remember: self.settings.auto_tick_rememberme,
             checking_update: false,
             registering_all_push: false,
         });
@@ -1499,7 +1500,7 @@ impl MainWindow {
         self.login_busy = true;
         self.open_menu_seed = None;
         self.show_toast(
-            format!("Sign into {} in the browser to refresh push & QR", target.name),
+            format!("Sign into {} in the browser (check \"Stay signed in\")", target.name),
             cx,
         );
 
@@ -1507,7 +1508,6 @@ impl MainWindow {
         let fcm = self.fcm.clone();
         let rt = self.runtime.clone();
         let custom_browser = self.settings.custom_browser_path.clone();
-        let auto_remember = self.settings.auto_tick_rememberme;
         let expected_puuid = target.puuid.clone();
         let target_name = target.name.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1519,7 +1519,6 @@ impl MainWindow {
                         api,
                         fcm,
                         custom_browser,
-                        auto_remember,
                         expected_puuid,
                         target_name,
                         cancel,
@@ -1646,15 +1645,6 @@ impl MainWindow {
                 cx.notify();
             }
         }
-    }
-
-    pub fn toggle_auto_rememberme(&mut self, cx: &mut Context<Self>) {
-        self.settings.auto_tick_rememberme = !self.settings.auto_tick_rememberme;
-        let _ = self.storage.save_settings(&self.settings);
-        if let Some(ActiveModal::Settings { auto_remember, .. }) = self.modal.as_mut() {
-            *auto_remember = self.settings.auto_tick_rememberme;
-        }
-        cx.notify();
     }
 
     pub fn open_vault_folder(&self) {
@@ -2710,14 +2700,12 @@ async fn run_session_refresh_pipeline(
     api: RiotApiClient,
     fcm: FcmServiceHandle,
     custom_browser: Option<String>,
-    auto_remember: bool,
     expected_puuid: Option<String>,
     target_name: String,
     cancel: Arc<AtomicBool>,
 ) -> RefreshSessionOutcome {
     let session = match capture_riot_login(
         custom_browser.as_deref(),
-        auto_remember,
         cancel,
         Duration::from_secs(600),
     )
@@ -2831,12 +2819,10 @@ async fn run_riot_login_pipeline(
     api: RiotApiClient,
     fcm: FcmServiceHandle,
     custom_browser: Option<String>,
-    auto_remember: bool,
     cancel: Arc<AtomicBool>,
 ) -> LoginOutcome {
     let session = match capture_riot_login(
         custom_browser.as_deref(),
-        auto_remember,
         cancel,
         Duration::from_secs(600),
     )

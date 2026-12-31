@@ -91,7 +91,6 @@ pub enum ActiveModal {
     },
     Settings {
         autostart: bool,
-        auto_remember: bool,
         checking_update: bool,
         registering_all_push: bool,
     },
@@ -134,12 +133,10 @@ pub fn render_modal_overlay(
         } => render_notice_modal(title, message, *is_warning, cx).into_any_element(),
         ActiveModal::Settings {
             autostart,
-            auto_remember,
             checking_update,
             registering_all_push,
         } => render_settings_modal(
             *autostart,
-            *auto_remember,
             *checking_update,
             *registering_all_push,
             win,
@@ -1188,7 +1185,6 @@ fn render_notice_modal(
 
 fn render_settings_modal(
     autostart: bool,
-    auto_remember: bool,
     checking_update: bool,
     registering_all_push: bool,
     win: &MainWindow,
@@ -1279,15 +1275,6 @@ fn render_settings_modal(
                 "Automatically launch RiotMobile-2FA-RS at Windows sign-in so push approvals are always ready.",
                 Box::new(cx.listener(|this, _, _, cx| {
                     this.toggle_autostart(cx);
-                })),
-            ))
-            .child(checkbox_row(
-                "set-rememberme",
-                auto_remember,
-                "Auto-tick \"Stay signed in\" on Riot login",
-                "Keeps your QR sign-in session long-lived when adding accounts via browser.",
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.toggle_auto_rememberme(cx);
                 })),
             ))
             .child(

@@ -159,37 +159,18 @@ pub struct FcmStoredConfig {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppSettings {
     #[serde(default)]
     pub tray_hint_shown: bool,
     #[serde(default)]
     pub legacy_import_dismissed: bool,
-    #[serde(default = "default_true")]
-    pub auto_tick_rememberme: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_browser_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_x: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_y: Option<f32>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            tray_hint_shown: false,
-            legacy_import_dismissed: false,
-            auto_tick_rememberme: true,
-            custom_browser_path: None,
-            window_x: None,
-            window_y: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
