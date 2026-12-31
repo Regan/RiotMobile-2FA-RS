@@ -303,7 +303,7 @@ fn render_import_modal(
                         div()
                             .id("import-diff-scroll")
                             .track_scroll(&win.import_scroll_state.handle)
-                            .on_scroll_wheel(|_, window, _| {
+                            .on_scroll(|_, window, _| {
                                 window.refresh();
                             })
                             .flex_1()

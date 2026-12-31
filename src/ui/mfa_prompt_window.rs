@@ -223,23 +223,25 @@ impl Render for MfaPromptWindow {
             .border_1()
             .border_color(theme::border_strong())
             .text_color(theme::text())
-            // Draggable custom titlebar
+            // Draggable custom titlebar (drag region kept separate from close button)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .h(px(34.0))
-                    .px(px(14.0))
                     .bg(theme::title_bg())
                     .border_b_1()
                     .border_color(theme::border())
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .h_full()
+                            .pl(px(14.0))
                             .items_center()
                             .gap(px(8.0))
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 div()
                                     .w(px(7.0))
@@ -258,6 +260,7 @@ impl Render for MfaPromptWindow {
                     .child(
                         div()
                             .id("mfa-close")
+                            .mr(px(8.0))
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))

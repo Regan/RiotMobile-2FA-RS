@@ -1324,23 +1324,27 @@ impl Render for MainWindow {
                 }),
             )
             // 1. Custom Frameless Draggable Titlebar (36px)
+            // Note: WindowControlArea::Drag MUST only cover the left drag strip, NOT the
+            // minimize/close buttons, otherwise Windows WM_NCHITTEST treats button clicks as drags.
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .h(px(36.0))
-                    .px(px(12.0))
                     .bg(theme::title_bg())
                     .border_b_1()
                     .border_color(theme::border())
                     .flex_none()
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .h_full()
+                            .pl(px(12.0))
                             .items_center()
                             .gap(px(8.0))
+                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 div()
                                     .w(px(18.0))
@@ -1394,13 +1398,16 @@ impl Render for MainWindow {
                         div()
                             .flex()
                             .items_center()
+                            .h_full()
+                            .pr(px(8.0))
                             .gap(px(4.0))
+                            .flex_none()
                             .child(
                                 div()
                                     .id("title-min")
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(4.0))
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1408,17 +1415,17 @@ impl Render for MainWindow {
                                     .text_color(theme::muted())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.hide_to_tray(window, cx);
-                                    }))
+                                    .on_click(|_, window, _| {
+                                        window.minimize_window();
+                                    })
                                     .child("—"),
                             )
                             .child(
                                 div()
                                     .id("title-close")
-                                    .w(px(24.0))
-                                    .h(px(22.0))
-                                    .rounded(px(4.0))
+                                    .w(px(26.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1549,7 +1556,7 @@ impl Render for MainWindow {
                         div()
                             .id("accounts-scroll")
                             .track_scroll(&self.scroll_state.handle)
-                            .on_scroll_wheel(|_, window, _| {
+                            .on_scroll(|_, window, _| {
                                 window.refresh();
                             })
                             .flex_1()

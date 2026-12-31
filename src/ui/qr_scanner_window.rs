@@ -179,33 +179,41 @@ impl Render for QrScannerWindow {
             .flex()
             .flex_col()
             .size_full()
-            // Opaque draggable header bar
+            // Opaque draggable header bar (drag region kept separate from close button)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .h(px(HEADER_BAR_HEIGHT))
-                    .px(px(10.0))
                     .bg(theme::title_bg())
                     .border_1()
                     .border_color(frame_color)
                     .rounded_t(px(8.0))
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if self.detected {
-                                theme::success()
-                            } else {
-                                theme::text()
-                            })
-                            .child(label_text),
+                            .flex()
+                            .flex_1()
+                            .h_full()
+                            .pl(px(10.0))
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if self.detected {
+                                        theme::success()
+                                    } else {
+                                        theme::text()
+                                    })
+                                    .child(label_text),
+                            ),
                     )
                     .child(
                         div()
                             .id("qr-close")
+                            .mr(px(4.0))
                             .w(px(22.0))
                             .h(px(22.0))
                             .flex()
