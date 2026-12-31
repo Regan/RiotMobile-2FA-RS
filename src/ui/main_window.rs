@@ -1182,8 +1182,435 @@ impl MainWindow {
             autostart: is_autostart_enabled(),
             auto_remember: self.settings.auto_tick_rememberme,
             checking_update: false,
+            registering_all_push: false,
         });
         cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Push Repair: Re-register Single, Bulk Re-register All, Refresh Session (Login)
+    // -------------------------------------------------------------------------
+
+    pub fn reregister_push_single(
+        &mut self,
+        account_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(account) = self.accounts.get(account_idx).cloned() else {
+            return;
+        };
+        if !account.has_sso() && account.access_token.is_none() {
+            self.modal = Some(ActiveModal::Notice {
+                title: "Login Session Needed".to_string(),
+                message: format!(
+                    "{} has no saved Riot login session (TOTP-only).\n\nOpen ⋮ → \"Refresh Session (Login)\" to sign in and enable push approvals without disabling 2FA.",
+                    account.name
+                ),
+                is_warning: true,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.show_toast(format!("Re-registering push for {}…", account.name), cx);
+        let api = self.api.clone();
+        let fcm = self.fcm.clone();
+        let rt = self.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let Some(fcm_tok) = fcm.wait_for_token(Duration::from_secs(20)).await else {
+                        return SinglePushResult::FcmNotReady;
+                    };
+                    let mut acct = account;
+                    let mut token = None;
+                    let mut rotated = false;
+
+                    if let Some(ref mut sso) = acct.sso {
+                        if sso.get("ssid").is_some_and(|v| !v.is_empty()) {
+                            match api.mint_access_token(sso).await {
+                                Ok(Some(fresh)) => {
+                                    token = Some(fresh);
+                                    rotated = true;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!("mint_access_token error during push repair: {err}");
+                                }
+                            }
+                        }
+                    }
+                    if token.is_none() {
+                        if let Some(cached) = acct.access_token.as_deref() {
+                            if is_valid_jwt(cached) {
+                                token = Some(cached.to_string());
+                            }
+                        }
+                    }
+
+                    let Some(tok) = token else {
+                        return SinglePushResult::SessionExpired;
+                    };
+
+                    match api.register_mfa_push_device(&tok, &fcm_tok).await {
+                        Ok(()) => SinglePushResult::Ok {
+                            rotated_sso: rotated.then_some(acct.sso).flatten(),
+                            access_token: tok,
+                        },
+                        Err(err) => SinglePushResult::ApiFailed(err),
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(SinglePushResult::Ok {
+                    rotated_sso,
+                    access_token,
+                }) => {
+                    let name = view
+                        .accounts
+                        .get_mut(account_idx)
+                        .map(|slot| {
+                            if let Some(new_sso) = rotated_sso {
+                                slot.sso = Some(new_sso);
+                            }
+                            slot.access_token = Some(access_token);
+                            slot.name.clone()
+                        })
+                        .unwrap_or_else(|| "account".to_string());
+                    view.persist_accounts();
+                    view.show_toast(format!("Push active for {name} ✓"), cx);
+                    cx.notify();
+                }
+                Ok(SinglePushResult::SessionExpired) => {
+                    let name = view
+                        .accounts
+                        .get(account_idx)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| "this account".to_string());
+                    view.modal = Some(ActiveModal::Notice {
+                        title: "Session Expired".to_string(),
+                        message: format!(
+                            "The saved Riot session for {name} has expired.\n\nClick ⋮ → \"Refresh Session (Login)\" on that card to sign back in and re-enable push notifications (no need to disable 2FA)."
+                        ),
+                        is_warning: true,
+                    });
+                    cx.notify();
+                }
+                Ok(SinglePushResult::FcmNotReady) => {
+                    view.modal = Some(ActiveModal::Notice {
+                        title: "Push Listener Not Ready".to_string(),
+                        message: "The background push listener hasn't acquired an FCM token yet. Wait for the green \"Push\" indicator in the titlebar and try again.".to_string(),
+                        is_warning: true,
+                    });
+                    cx.notify();
+                }
+                Ok(SinglePushResult::ApiFailed(err)) => {
+                    view.modal = Some(ActiveModal::Error {
+                        title: "Push Registration Failed".to_string(),
+                        message: err.to_string(),
+                        details: describe_error(&err),
+                        expanded: false,
+                        copied: false,
+                    });
+                    cx.notify();
+                }
+                Err(e) => {
+                    view.modal = Some(ActiveModal::Error {
+                        title: "Push Registration Failed".to_string(),
+                        message: e.to_string(),
+                        details: String::new(),
+                        expanded: false,
+                        copied: false,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn reregister_push_all_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ActiveModal::Settings {
+            registering_all_push,
+            ..
+        }) = self.modal.as_mut()
+        {
+            if *registering_all_push {
+                return;
+            }
+            *registering_all_push = true;
+            cx.notify();
+        }
+
+        let accounts_snapshot: Vec<(usize, Account)> =
+            self.accounts.iter().cloned().enumerate().collect();
+        let api = self.api.clone();
+        let fcm = self.fcm.clone();
+        let rt = self.runtime.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let summary = rt
+                .spawn(async move {
+                    let Some(fcm_tok) = fcm.wait_for_token(Duration::from_secs(20)).await else {
+                        return Err("Push listener is not ready yet. Wait for the green \"Push\" indicator and retry.".to_string());
+                    };
+                    let mut ok_names = Vec::new();
+                    let mut expired_names = Vec::new();
+                    let mut totp_only_names = Vec::new();
+                    let mut failed_names = Vec::new();
+                    let mut updates = Vec::new();
+
+                    for (idx, mut acct) in accounts_snapshot {
+                        if !acct.has_sso() && acct.access_token.is_none() {
+                            totp_only_names.push(acct.name);
+                            continue;
+                        }
+                        let mut token = None;
+                        let mut rotated = false;
+                        if let Some(ref mut sso) = acct.sso {
+                            if sso.get("ssid").is_some_and(|v| !v.is_empty()) {
+                                if let Ok(Some(fresh)) = api.mint_access_token(sso).await {
+                                    token = Some(fresh);
+                                    rotated = true;
+                                }
+                            }
+                        }
+                        if token.is_none() {
+                            if let Some(cached) = acct.access_token.as_deref() {
+                                if is_valid_jwt(cached) {
+                                    token = Some(cached.to_string());
+                                }
+                            }
+                        }
+                        let Some(tok) = token else {
+                            expired_names.push(acct.name);
+                            continue;
+                        };
+                        match api.register_mfa_push_device(&tok, &fcm_tok).await {
+                            Ok(()) => {
+                                ok_names.push(acct.name);
+                                updates.push((
+                                    idx,
+                                    rotated.then_some(acct.sso).flatten(),
+                                    tok,
+                                ));
+                            }
+                            Err(err) => {
+                                failed_names.push(format!("{} ({err})", acct.name));
+                            }
+                        }
+                    }
+
+                    Ok(BulkPushSummary {
+                        ok_names,
+                        expired_names,
+                        totp_only_names,
+                        failed_names,
+                        updates,
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match summary {
+                Ok(Ok(res)) => {
+                    for (idx, new_sso, new_tok) in res.updates {
+                        if let Some(slot) = view.accounts.get_mut(idx) {
+                            if let Some(sso) = new_sso {
+                                slot.sso = Some(sso);
+                            }
+                            slot.access_token = Some(new_tok);
+                        }
+                    }
+                    view.persist_accounts();
+
+                    let mut lines = vec![format!(
+                        "Push registered: {} account(s)",
+                        res.ok_names.len()
+                    )];
+                    if !res.expired_names.is_empty() {
+                        lines.push(format!(
+                            "\nExpired session (use ⋮ → Refresh Session):\n• {}",
+                            res.expired_names.join("\n• ")
+                        ));
+                    }
+                    if !res.totp_only_names.is_empty() {
+                        lines.push(format!(
+                            "\nNo login session / TOTP-only (use ⋮ → Refresh Session):\n• {}",
+                            res.totp_only_names.join("\n• ")
+                        ));
+                    }
+                    if !res.failed_names.is_empty() {
+                        lines.push(format!(
+                            "\nFailed:\n• {}",
+                            res.failed_names.join("\n• ")
+                        ));
+                    }
+
+                    let has_issues = !res.expired_names.is_empty()
+                        || !res.totp_only_names.is_empty()
+                        || !res.failed_names.is_empty();
+                    view.modal = Some(ActiveModal::Notice {
+                        title: "Push Repair Summary".to_string(),
+                        message: lines.join("\n"),
+                        is_warning: has_issues,
+                    });
+                    cx.notify();
+                }
+                Ok(Err(msg)) => {
+                    view.modal = Some(ActiveModal::Notice {
+                        title: "Push Listener Not Ready".to_string(),
+                        message: msg,
+                        is_warning: true,
+                    });
+                    cx.notify();
+                }
+                Err(e) => {
+                    view.modal = Some(ActiveModal::Error {
+                        title: "Push Repair Failed".to_string(),
+                        message: e.to_string(),
+                        details: String::new(),
+                        expanded: false,
+                        copied: false,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-authenticates an existing account in the browser to refresh its `puuid` + `sso`
+    /// and register push notifications WITHOUT calling `enable_mfa` or touching its 2FA seed.
+    pub fn refresh_session_via_login(
+        &mut self,
+        account_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.login_busy {
+            return;
+        }
+        let Some(target) = self.accounts.get(account_idx).cloned() else {
+            return;
+        };
+        self.login_busy = true;
+        self.open_menu_seed = None;
+        self.show_toast(
+            format!("Sign into {} in the browser to refresh push & QR", target.name),
+            cx,
+        );
+
+        let api = self.api.clone();
+        let fcm = self.fcm.clone();
+        let rt = self.runtime.clone();
+        let custom_browser = self.settings.custom_browser_path.clone();
+        let auto_remember = self.settings.auto_tick_rememberme;
+        let expected_puuid = target.puuid.clone();
+        let target_name = target.name.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rt
+                .spawn(async move {
+                    run_session_refresh_pipeline(
+                        api,
+                        fcm,
+                        custom_browser,
+                        auto_remember,
+                        expected_puuid,
+                        target_name,
+                        cancel,
+                    )
+                    .await
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.login_busy = false;
+                match outcome {
+                    Ok(RefreshSessionOutcome::Cancelled) => cx.notify(),
+                    Ok(RefreshSessionOutcome::AccountMismatch {
+                        expected,
+                        signed_in,
+                    }) => {
+                        view.modal = Some(ActiveModal::Notice {
+                            title: "Different Account Signed In".to_string(),
+                            message: format!(
+                                "You signed into {signed_in}, which does not match {expected}. Your saved account was left untouched."
+                            ),
+                            is_warning: true,
+                        });
+                        cx.notify();
+                    }
+                    Ok(RefreshSessionOutcome::Error {
+                        title,
+                        message,
+                        details,
+                    }) => {
+                        view.modal = Some(ActiveModal::Error {
+                            title,
+                            message,
+                            details,
+                            expanded: false,
+                            copied: false,
+                        });
+                        cx.notify();
+                    }
+                    Ok(RefreshSessionOutcome::Success {
+                        riot_id,
+                        puuid,
+                        sso,
+                        sso_expires,
+                        access_token,
+                        push_note,
+                    }) => {
+                        let short_session = sso_expires.is_none();
+                        if let Some(slot) = view.accounts.get_mut(account_idx) {
+                            if Account::is_generic_name(&slot.name)
+                                && !Account::is_generic_name(&riot_id)
+                            {
+                                slot.name = riot_id.clone();
+                            }
+                            if puuid.is_some() {
+                                slot.puuid = puuid;
+                            }
+                            slot.sso = Some(sso);
+                            slot.sso_expires = sso_expires;
+                            slot.access_token = access_token;
+                            let display_name = slot.name.clone();
+                            view.persist_accounts();
+
+                            let mut msg = format!(
+                                "Session refreshed for {display_name} (2FA seed preserved){push_note}"
+                            );
+                            if short_session {
+                                msg.push_str("\n\nNote: Riot gave a short session (\"Stay signed in\" was off). Push & QR may stop working in a few days unless ticked.");
+                            }
+                            view.modal = Some(ActiveModal::Notice {
+                                title: "Session Refreshed".to_string(),
+                                message: msg,
+                                is_warning: short_session,
+                            });
+                        }
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        view.modal = Some(ActiveModal::Error {
+                            title: "Session Refresh Failed".to_string(),
+                            message: e.to_string(),
+                            details: String::new(),
+                            expanded: false,
+                            copied: false,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
@@ -1869,11 +2296,13 @@ impl MainWindow {
 
         let has_push = acc.has_push_capability();
         let has_qr = acc.has_qr_capability();
-        let badge_text = if has_push { "Push · QR" } else { "TOTP only" };
-        let badge_color = if has_push {
-            theme::success()
+        let sso_expired = acc.is_sso_known_expired();
+        let (badge_text, badge_color) = if sso_expired {
+            ("Session expired", theme::warn())
+        } else if has_push {
+            ("Push · QR", theme::success())
         } else {
-            theme::muted()
+            ("TOTP only", theme::muted())
         };
 
         let formatted_code = format_code_spaced(&raw_code);
@@ -2111,7 +2540,7 @@ impl MainWindow {
                         .absolute()
                         .right(px(10.0))
                         .top(px(38.0))
-                        .w(px(148.0))
+                        .w(px(184.0))
                         .py(px(4.0))
                         .rounded(px(8.0))
                         .bg(theme::title_bg())
@@ -2122,6 +2551,25 @@ impl MainWindow {
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
+                        .child(menu_item(
+                            ("m-rereg-push", orig_idx),
+                            "Re-register Push",
+                            theme::accent(),
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_menu_seed = None;
+                                this.reregister_push_single(orig_idx, window, cx);
+                            }),
+                        ))
+                        .child(menu_item(
+                            ("m-refresh-login", orig_idx),
+                            "Refresh Session (Login)",
+                            theme::text(),
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_menu_seed = None;
+                                this.refresh_session_via_login(orig_idx, window, cx);
+                            }),
+                        ))
+                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
                         .child(menu_item(
                             ("m-view", orig_idx),
                             "View Seed",
@@ -2217,6 +2665,140 @@ fn compute_codes(accounts: &[Account]) -> Vec<String> {
         .iter()
         .map(|a| get_code(&a.seed).unwrap_or_else(|_| "ERROR".to_string()))
         .collect()
+}
+
+enum SinglePushResult {
+    Ok {
+        rotated_sso: Option<HashMap<String, String>>,
+        access_token: String,
+    },
+    SessionExpired,
+    FcmNotReady,
+    ApiFailed(anyhow::Error),
+}
+
+struct BulkPushSummary {
+    ok_names: Vec<String>,
+    expired_names: Vec<String>,
+    totp_only_names: Vec<String>,
+    failed_names: Vec<String>,
+    updates: Vec<(usize, Option<HashMap<String, String>>, String)>,
+}
+
+enum RefreshSessionOutcome {
+    Cancelled,
+    AccountMismatch {
+        expected: String,
+        signed_in: String,
+    },
+    Error {
+        title: String,
+        message: String,
+        details: String,
+    },
+    Success {
+        riot_id: String,
+        puuid: Option<String>,
+        sso: HashMap<String, String>,
+        sso_expires: Option<i64>,
+        access_token: Option<String>,
+        push_note: String,
+    },
+}
+
+async fn run_session_refresh_pipeline(
+    api: RiotApiClient,
+    fcm: FcmServiceHandle,
+    custom_browser: Option<String>,
+    auto_remember: bool,
+    expected_puuid: Option<String>,
+    target_name: String,
+    cancel: Arc<AtomicBool>,
+) -> RefreshSessionOutcome {
+    let session = match capture_riot_login(
+        custom_browser.as_deref(),
+        auto_remember,
+        cancel,
+        Duration::from_secs(600),
+    )
+    .await
+    {
+        Ok(Some(s)) => s,
+        Ok(None) => return RefreshSessionOutcome::Cancelled,
+        Err(err) => {
+            return RefreshSessionOutcome::Error {
+                title: "Session Refresh Failed".to_string(),
+                message: err.to_string(),
+                details: describe_error(&err),
+            };
+        }
+    };
+
+    if session.cookies.is_empty() {
+        return RefreshSessionOutcome::Error {
+            title: "Session Refresh Error".to_string(),
+            message: "Login succeeded, but session cookies could not be captured.".to_string(),
+            details: String::new(),
+        };
+    }
+
+    let csrf = match api.fetch_new_csrf_token(&session.cookies).await {
+        Ok(c) => c,
+        Err(_) => match session.csrf {
+            Some(c) if !c.is_empty() => c,
+            _ => {
+                return RefreshSessionOutcome::Error {
+                    title: "CSRF Error".to_string(),
+                    message: "Login succeeded, but the CSRF token could not be read.".to_string(),
+                    details: String::new(),
+                };
+            }
+        },
+    };
+
+    let (riot_id, puuid) = match api.fetch_account_user(&session.cookies, &csrf).await {
+        Ok(user) => (riot_id_from_user(&user), puuid_from_user(&user)),
+        Err(_) => (target_name.clone(), expected_puuid.clone()),
+    };
+
+    // Guard against accidentally signing into a different Riot account
+    if let (Some(exp), Some(got)) = (expected_puuid.as_deref(), puuid.as_deref()) {
+        if !exp.is_empty() && !got.is_empty() && exp != got {
+            return RefreshSessionOutcome::AccountMismatch {
+                expected: target_name,
+                signed_in: riot_id,
+            };
+        }
+    }
+
+    let mut sso = session.sso;
+    let mut access_token = None;
+    if sso.get("ssid").is_some_and(|v| !v.is_empty()) {
+        if let Ok(Some(tok)) = api.mint_access_token(&mut sso).await {
+            access_token = Some(tok);
+        }
+    }
+
+    let push_note = match (&puuid, &access_token) {
+        (None, _) => "\n\n(Push approval unavailable: could not read account PUUID.)".to_string(),
+        (_, None) => "\n\n(Push approval unavailable: missing RSO access token.)".to_string(),
+        (Some(_), Some(tok)) => match fcm.wait_for_token(Duration::from_secs(30)).await {
+            Some(fcm_tok) => match api.register_mfa_push_device(tok, &fcm_tok).await {
+                Ok(()) => "\n\nPush approval is now active on this PC.".to_string(),
+                Err(err) => format!("\n\n(Push approval registration failed: {err})"),
+            },
+            None => "\n\n(Push approval unavailable: push listener not ready yet.)".to_string(),
+        },
+    };
+
+    RefreshSessionOutcome::Success {
+        riot_id,
+        puuid,
+        sso,
+        sso_expires: session.sso_expires,
+        access_token,
+        push_note,
+    }
 }
 
 enum LoginOutcome {

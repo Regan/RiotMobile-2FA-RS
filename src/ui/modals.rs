@@ -93,6 +93,7 @@ pub enum ActiveModal {
         autostart: bool,
         auto_remember: bool,
         checking_update: bool,
+        registering_all_push: bool,
     },
     Update(UpdateModalState),
 }
@@ -135,8 +136,16 @@ pub fn render_modal_overlay(
             autostart,
             auto_remember,
             checking_update,
-        } => render_settings_modal(*autostart, *auto_remember, *checking_update, win, cx)
-            .into_any_element(),
+            registering_all_push,
+        } => render_settings_modal(
+            *autostart,
+            *auto_remember,
+            *checking_update,
+            *registering_all_push,
+            win,
+            cx,
+        )
+        .into_any_element(),
         ActiveModal::Update(state) => render_update_modal(state, cx).into_any_element(),
     };
 
@@ -1181,6 +1190,7 @@ fn render_settings_modal(
     autostart: bool,
     auto_remember: bool,
     checking_update: bool,
+    registering_all_push: bool,
     win: &MainWindow,
     cx: &mut Context<MainWindow>,
 ) -> impl IntoElement {
@@ -1329,6 +1339,50 @@ fn render_settings_modal(
                                 }),
                             )),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::card_bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child("Push notifications repair"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::muted())
+                                    .child("Re-registers this PC as the active push device for all SSO accounts."),
+                            ),
+                    )
+                    .child(secondary_btn(
+                        "set-rereg-all",
+                        if registering_all_push {
+                            "Working…"
+                        } else {
+                            "Re-register all"
+                        },
+                        cx.listener(|this, _, window, cx| {
+                            this.reregister_push_all_accounts(window, cx);
+                        }),
+                    )),
             )
             .child(
                 div()

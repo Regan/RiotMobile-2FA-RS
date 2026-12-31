@@ -53,6 +53,20 @@ impl Account {
         self.has_sso()
     }
 
+    pub fn is_sso_known_expired(&self) -> bool {
+        if !self.has_sso() {
+            return false;
+        }
+        let Some(exp) = self.sso_expires else {
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        exp > 0 && exp < now
+    }
+
     pub fn is_generic_name(name: &str) -> bool {
         let trimmed = name.trim();
         trimmed.is_empty()
