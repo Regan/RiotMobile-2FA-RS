@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.1.7](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.7) — 2027-01-01
+
+### Changed
+
+- The footer now shows a lock and the number of saved accounts. Hover over the count to learn how Windows protects the vault.
+- New tooltips explain account status, the code countdown, copy and reveal controls, import options, and account menu actions.
+
+### Fixed
+
+- Centered the **×** and QR icons inside their buttons.
+
 ## [v0.1.6](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.6) — 2027-01-01
 
 ### Changed
