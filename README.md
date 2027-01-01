@@ -30,6 +30,7 @@
     <a href="#migrating-from-riot2fa">Migrating from Riot2FA</a> ·
     <a href="#security--storage">Security</a> ·
     <a href="#building-from-source">Building</a> ·
+    <a href="CHANGELOG.md">Changelog</a> ·
     <a href="#credits">Credits</a>
   </p>
 </div>
