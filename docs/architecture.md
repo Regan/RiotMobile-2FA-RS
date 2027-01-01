@@ -1,0 +1,106 @@
+# RiotMobile-2FA-RS architecture
+
+[README](../README.md) · [User guide](user-guide.md) · [Build instructions](#building-from-source) · [Changelog](../CHANGELOG.md)
+
+The app runs in one Windows process. GPUI owns the windows and the live account list. Tokio runs network requests, the push listener, and the named pipe listener. The main window can stay hidden while the process receives push requests and opens separate approval prompts.
+
+## Runtime and ownership
+
+[`main.rs`](../src/main.rs) opens the vault, creates a two-worker Tokio runtime, and starts the network and Windows listeners. It passes the open vault, storage, API client, runtime handle, push handle, event receivers, and visibility flag to [`MainWindow::new`](../src/ui/main_window.rs) through `WindowDependencies`.
+
+```mermaid
+flowchart TD
+    Tray["Tray actions"] -->|AppCommand| UI["GPUI MainWindow"]
+    Pipe["Second launch via named pipe"] -->|ShowMainWindow| UI
+    Push["Tokio push listener"] -->|FcmEvent| UI
+    UI -->|Matched request| Prompt["MFA prompt"]
+    Prompt -->|PromptFinishedEvent| UI
+    UI -->|Account snapshot| Work["Tokio login, QR or push repair"]
+    Work -->|Result| UI
+    UI -->|Checked edit| Accounts["Accounts"]
+    Accounts -->|replace| Vault["AccountVault"]
+    Vault -->|DPAPI and atomic write| Disk["accounts.dat"]
+```
+
+| Where to make a change | Responsibility |
+| --- | --- |
+| [`ui`](../src/ui) | GPUI state, rendering, event handling, and applying task results. [`main_window/`](../src/ui/main_window) groups handlers by feature. |
+| [`services`](../src/services) | Account edits, enrollment, session refresh, push repair, QR requests, migration, and staged updates. |
+| [`core`](../src/core) | Account models, TOTP, share codes, import planning, DPAPI, file storage, and logging. |
+| [`net`](../src/net) | Riot HTTP requests, browser sign-in, push transport, and GitHub release downloads. |
+| [`platform`](../src/platform) | Windows startup, single-instance activation, native window operations, notifications, and screen capture. |
+
+The app uses concrete clients at startup. Narrow interfaces make failure cases testable. For example, [`AccountRepository`](../src/services/accounts.rs) allows a test to simulate a failed save. [`SessionApi`](../src/services/session.rs) and [`PushRegistrar`](../src/services/push.rs) let tests exercise session refresh and push registration independently.
+
+## Startup and tray restoration
+
+1. [`SingleInstanceGuard`](../src/platform/single_instance.rs) uses a named mutex. A second launch sends a wake-up request over a named pipe and exits. The first process routes it through the same `AppCommand::ShowMainWindow` path as the tray.
+2. A missing vault starts empty. If the existing vault is locked, corrupt, or unreadable, startup stops before background writers start. Unreadable settings fall back to defaults for that session.
+3. [Windows autostart](../src/platform/autostart.rs) records the current executable with `--minimized`. Both `--minimized` and `--tray` request a hidden start. If tray creation fails, the main window opens visibly.
+4. `main_window_options` requests a fixed 420 × 520 window in GPUI logical pixels near the lower-right corner of the primary display. The fallback is a centered window.
+
+The distinction between **initial placement** and **current visibility** matters. A hidden window still has its Windows default bounds until GPUI applies its pending placement. [`TrayWindow::show`](../src/platform/window_ext.rs) calls `activate_window()` on the first reveal after a hidden start. Calling Win32 show directly at this point can expose a nearly full-screen window. Later restores use the native handle to show and focus the window where the user left it.
+
+[`hide_to_tray`](../src/ui/main_window/window_state.rs) clears pinned and hovered codes, closes import, seed, and share dialogs, and hides the window. If there is no usable tray or window handle, it quits. While hidden, the main window skips countdown updates. Restoring it runs an immediate tick. **Quit** stops push delivery and exits GPUI, then the entry point releases the instance guard and shuts down Tokio.
+
+## Account changes and persistence
+
+[`Accounts`](../src/services/accounts.rs) wraps the repository and keeps identity metadata in memory. A list position can change while a request is in flight. For example, deleting the first row shifts every later row by one.
+
+| Identifier | Lifetime and purpose |
+| --- | --- |
+| `AccountId` | Identifies an account within the open vault. Replacing its seed assigns a new ID. The UI uses IDs for pinned codes. |
+| `AccountKey` | Pairs the ID with a revision. A change to an existing account with the same seed increments its revision. |
+| Vault generation | Advances on a successful change to the list. Import previews record it because their plans refer to row positions. |
+
+For a background edit, take a `Snapshot` with the account and its key. Run the request on the copy, then return the result to GPUI. [`MainWindow::edit_accounts`](../src/ui/main_window/window_state.rs) routes the edit through `Accounts`, which rejects removed or revised keys. A stale import preview must be reviewed again. These IDs and revisions stay out of the vault and share codes.
+
+[`AccountVault::replace`](../src/core/storage.rs) serializes the candidate list, protects it with DPAPI, writes a sibling temporary file, syncs it, and renames it into place. Only after that succeeds do the repository and `Accounts` publish the new list, keys, and generation. A failed save leaves the previous list visible. A successful change refreshes the code cache and drops pins for removed IDs.
+
+## Feature flows
+
+### Sign-in, QR, and push repair
+
+- [Login](../src/services/login.rs) distinguishes new enrollment from refreshing a saved account. Refresh requires a returned Riot account ID and checks it against the stored ID when present. It keeps the current seed.
+- [QR sign-in](../src/ui/main_window/qr.rs) uses a [scanner window](../src/ui/qr_scanner_window.rs) and either a preselected account or the account picker. The lookup saves any refreshed session before presenting the result. Confirmation checks the returned account key again before sending approval.
+- [Push repair](../src/services/push.rs) records session refresh and registration outcomes separately. A failed registration can still leave a valid refreshed session. Batch repair skips stale snapshots individually and saves the remaining changes together.
+
+### Incoming push requests
+
+The [FCM supervisor](../src/net/fcm/mod.rs) sends status and push events to GPUI. The main window matches each request to a stored Riot account ID, drops timestamped requests older than 180 seconds, and suppresses duplicate open prompts by request ID when available. The [prompt window](../src/ui/mfa_prompt_window.rs) reports completion or dismissal so the main window can release that ID.
+
+### Imports
+
+[`plan_import`](../src/core/legacy_import.rs) compares incoming accounts with the current list. The [import handler](../src/ui/main_window/import.rs) commits the reviewed plan before [migration](../src/services/import.rs) merges push history and optionally saves device credentials. Failures in those later steps produce warnings while preserving the account changes.
+
+Clones of `AppStorage` share a lock for push history and a revision counter for device credentials. The lock serializes history merges. The revision prevents an older registration request from overwriting credentials imported while it was running.
+
+### Updates
+
+The [updater](../src/net/updater.rs) checks GitHub Releases against the [Cargo package version](../src/version.rs) and verifies the executable when a matching checksum is published. The [update dialog](../src/ui/main_window/updates.rs) associates progress and completion with the current download’s cancellation flag. [`StagedUpdate`](../src/services/updates.rs) checks cancellation again before launch and discards the download on drop unless the launcher accepted it.
+
+## Building from source
+
+Use stable [Rust](https://rustup.rs/) on Windows x64. For the MSVC toolchain, install the Visual Studio C++ build tools and Windows SDK. Run these commands from the repository root to reproduce the [Windows CI checks](../.github/workflows/ci.yml) and build the executable.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo check --locked --all-targets
+cargo build --release --locked
+```
+
+The executable is `target\release\RiotMobile-2FA-RS.exe`. Quit any running copy at that path before rebuilding. The [desktop regression tests](#verification) require an interactive Windows session and run separately from CI.
+
+## Verification
+
+Storage tests use temporary directories and Windows DPAPI. Updater tests use a local HTTP server. The following tests also need an interactive Windows desktop with a graphics device, so they are excluded from the default run.
+
+```powershell
+cargo test --locked --lib scrollbar_drag_and_filter_wheel -- --ignored
+cargo test --locked --bin RiotMobile-2FA-RS tray_startup_uses_compact_bounds -- --ignored
+```
+
+- The [input test](../src/ui/text_input/scroll_tests.rs) exercises [scrollbar dragging](../src/ui/scrollbar.rs) away from the track, mouse release, and [search input](../src/ui/text_input.rs) scrolling, focus, and clearing.
+- The [tray test](../src/main.rs) opens a blank GPUI window with the production startup options, shows it twice with a hide between shows, and checks both viewport sizes within one logical pixel. It does not start the account services or exercise Windows sign-in itself.
