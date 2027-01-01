@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.1.5](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.5) — 2027-01-01
+
+### Fixed
+
+- The **⋮** account menu now opens above the button when there is too little room below it. All actions stay accessible at the bottom of the list.
+
+### Added
+
+- Hover over **Push**, **Syncing**, or **Offline** in the title bar to see this PC’s push connection status.
+- Added tooltips and accessibility labels to the QR, account actions, Settings, Clear search, Minimize, and Close buttons.
+
 ## [v0.1.4](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.4) — 2027-01-01
 
 ### Fixed
