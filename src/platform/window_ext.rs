@@ -69,7 +69,30 @@ pub fn hide_window(hwnd: HWND) {
     }
 }
 
-pub fn show_and_focus_window(hwnd: HWND) {
+pub struct TrayWindow {
+    initial_placement_pending: bool,
+}
+
+impl TrayWindow {
+    pub fn new(start_hidden: bool) -> Self {
+        Self {
+            initial_placement_pending: start_hidden,
+        }
+    }
+
+    pub fn show(&mut self, window: &gpui::Window) {
+        // GPUI defers the requested bounds of a hidden Windows window until
+        // activation. Showing its HWND directly would expose CW_USEDEFAULT.
+        if std::mem::take(&mut self.initial_placement_pending) {
+            window.activate_window();
+        } else if let Some(hwnd) = hwnd_from_gpui_window(window) {
+            // After initial placement, reveal the existing window where the user left it.
+            show_and_focus_window(hwnd);
+        }
+    }
+}
+
+fn show_and_focus_window(hwnd: HWND) {
     let raw = hwnd.0 as usize;
     unsafe {
         let _ = ShowWindowAsync(hwnd, SW_RESTORE);

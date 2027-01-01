@@ -13,6 +13,7 @@ use crate::net::riot_api::RiotApiClient;
 use crate::net::updater::check_for_update;
 use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::platform::notifications::show_toast_notification;
+use crate::platform::window_ext::TrayWindow;
 use crate::services::accounts::{AccountId, AccountKey, Accounts};
 use crate::ui::mfa_prompt_window::{MfaPromptWindow, PromptFinishedEvent};
 use crate::ui::modals::{ActiveModal, ImportTab, UpdateModalState};
@@ -81,6 +82,7 @@ pub struct MainWindow {
 
     // Runtime & status
     fcm_status: FcmStatus,
+    tray_window: TrayWindow,
     window_visible: Arc<AtomicBool>,
     login_busy: bool,
     qr_busy: bool,
@@ -256,6 +258,7 @@ impl MainWindow {
             pinned_accounts: HashSet::new(),
             menu_account: None,
             fcm_status: FcmStatus::Connecting,
+            tray_window: TrayWindow::new(!window_visible.load(Ordering::Relaxed)),
             window_visible,
             login_busy: false,
             qr_busy: false,

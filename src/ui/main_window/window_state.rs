@@ -4,7 +4,7 @@ use gpui::{Context, Window};
 
 use super::{ActiveModal, AppCommand, AppSettings, GlobalTray, MainWindow, compute_codes};
 use crate::platform::notifications::show_toast_notification;
-use crate::platform::window_ext::{hide_window, hwnd_from_gpui_window, show_and_focus_window};
+use crate::platform::window_ext::{hide_window, hwnd_from_gpui_window};
 use crate::services::accounts::{Accounts, EditError};
 use crate::version::APP_NAME;
 
@@ -101,9 +101,7 @@ impl MainWindow {
 
     pub(super) fn restore_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_visible.store(true, Ordering::Relaxed);
-        if let Some(hwnd) = hwnd_from_gpui_window(window) {
-            show_and_focus_window(hwnd);
-        }
+        self.tray_window.show(window);
         self.on_tick(cx);
     }
 }
