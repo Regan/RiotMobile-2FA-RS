@@ -4,6 +4,7 @@ use super::{ImportModalState, ImportTab, MainWindow, modal_shell, primary_btn, s
 use crate::core::legacy_import::{ImportAction, ImportMatchKind};
 use crate::ui::scrollbar::vertical_scrollbar;
 use crate::ui::theme;
+use crate::ui::tooltip::tooltip;
 
 pub(super) fn render_import_modal(
     state: &ImportModalState,
@@ -229,6 +230,7 @@ pub(super) fn render_import_modal(
                                     })
                                     .when(can_cycle, |el| {
                                         el.cursor_pointer()
+                                            .tooltip(tooltip("Click to cycle through import actions"))
                                             .hover(|s| s.border_color(theme::accent()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.cycle_import_row_action(i, cx);

@@ -3,8 +3,8 @@ use gpui::{
     ScrollHandle, SharedString, StyledText, Window, canvas, div, fill, prelude::*, px, size,
 };
 
-use crate::ui::theme;
 use crate::ui::tooltip::icon_button;
+use crate::ui::{icons, theme};
 
 mod buffer;
 #[cfg(test)]
@@ -100,7 +100,6 @@ impl TextInput {
             .flex_none()
             .size(px(24.0))
             .mr(px(4.0))
-            .text_base()
             .text_color(theme::subtext())
             .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
             .on_click(cx.listener(|input, _, window, cx| {
@@ -108,7 +107,7 @@ impl TextInput {
                 input.notify_change(window, cx);
                 window.focus(&input.focus_handle, cx);
             }))
-            .child("×")
+            .child(icons::close())
     }
 
     fn handle_key_down(

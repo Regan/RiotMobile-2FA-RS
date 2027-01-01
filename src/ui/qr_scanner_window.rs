@@ -14,6 +14,7 @@ use crate::platform::window_ext::{
     set_window_topmost,
 };
 use crate::ui::theme;
+use crate::ui::tooltip::tooltip;
 
 const HEADER_BAR_HEIGHT: f32 = 30.0;
 
@@ -211,6 +212,7 @@ impl Render for QrScannerWindow {
                     .child(
                         div()
                             .id("qr-close")
+                            .tooltip(tooltip("Cancel QR scan"))
                             .mr(px(4.0))
                             .w(px(22.0))
                             .h(px(22.0))

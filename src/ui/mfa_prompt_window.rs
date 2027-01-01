@@ -9,6 +9,7 @@ use crate::core::models::{Account, MfaPushPayload};
 use crate::net::riot_api::RiotApiClient;
 use crate::platform::window_ext::{hwnd_from_gpui_window, set_window_topmost};
 use crate::ui::theme;
+use crate::ui::tooltip::tooltip;
 
 #[derive(Debug, Clone)]
 pub enum PromptFinishedEvent {
@@ -263,6 +264,7 @@ impl Render for MfaPromptWindow {
                     .child(
                         div()
                             .id("mfa-close")
+                            .tooltip(tooltip("Dismiss without answering the request"))
                             .mr(px(8.0))
                             .px(px(6.0))
                             .py(px(2.0))
@@ -353,6 +355,7 @@ impl Render for MfaPromptWindow {
                                                 el.child(
                                                     div()
                                                         .id("open-map-link")
+                                                        .tooltip(tooltip("Open the sign-in location in Google Maps"))
                                                         .text_color(theme::accent())
                                                         .cursor_pointer()
                                                         .underline()

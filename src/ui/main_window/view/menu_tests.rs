@@ -31,6 +31,7 @@ impl Render for Cards {
                                 menu_item(
                                     ("item", item),
                                     "Action",
+                                    "Test action",
                                     theme::text(),
                                     move |_, _, _| {
                                         selected.set(Some((row, item)));

@@ -6,8 +6,8 @@ use crate::core::share::export_account;
 use crate::ui::countdown_ring::countdown_ring;
 use crate::ui::modals::render_modal_overlay;
 use crate::ui::scrollbar::vertical_scrollbar;
-use crate::ui::theme;
 use crate::ui::tooltip::{icon_button, tooltip};
+use crate::ui::{icons, theme};
 
 #[cfg(test)]
 mod menu_tests;
@@ -157,7 +157,7 @@ impl Render for MainWindow {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.hide_to_tray(window, cx);
                                     }))
-                                    .child("✕"),
+                                    .child(icons::close()),
                             ),
                     ),
             )
@@ -175,6 +175,7 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .id("btn-add-account")
+                            .tooltip(tooltip("Sign in to Riot in your browser to add an account"))
                             .h(px(32.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
@@ -249,6 +250,7 @@ impl Render for MainWindow {
                                 .child(
                                     div()
                                         .id("banner-dismiss")
+                                        .tooltip(tooltip("Dismiss the Riot2FA import suggestion"))
                                         .px(px(4.0))
                                         .text_xs()
                                         .text_color(theme::subtext())
@@ -360,12 +362,7 @@ impl Render for MainWindow {
                                     }))
                                     .child("⚙"),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::muted())
-                                    .child(format!("DPAPI · {}", self.accounts.len())),
-                            ),
+                            .child(vault_status(self.accounts.len())),
                     )
                     .child(
                         div()
@@ -375,6 +372,9 @@ impl Render for MainWindow {
                             .child(
                                 div()
                                     .id("dock-import")
+                                    .tooltip(tooltip(
+                                        "Import from Riot2FA, a share code, or a seed",
+                                    ))
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
@@ -393,6 +393,12 @@ impl Render for MainWindow {
                             .child(
                                 div()
                                     .id("dock-qr")
+                                    .tooltip(tooltip(
+                                        "Scan an on-screen QR code, then choose an account",
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
@@ -409,7 +415,8 @@ impl Render for MainWindow {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_qr_scan(None, window, cx);
                                     }))
-                                    .child("▣ Scan QR"),
+                                    .child(icons::qr())
+                                    .child("Scan QR"),
                             ),
                     ),
             )
@@ -467,12 +474,24 @@ impl MainWindow {
         let has_push = acc.has_push_capability();
         let has_qr = acc.has_qr_capability();
         let sso_expired = acc.is_sso_known_expired();
-        let (badge_text, badge_color) = if sso_expired {
-            ("Session expired", theme::warn())
+        let (badge_text, badge_color, badge_hint) = if sso_expired {
+            (
+                "Session expired",
+                theme::warn(),
+                "Codes still work. Refresh the session from ⋮.",
+            )
         } else if has_push {
-            ("Push · QR", theme::success())
+            (
+                "Push · QR",
+                theme::success(),
+                "This account supports push approvals and QR sign-in.",
+            )
         } else {
-            ("TOTP only", theme::muted())
+            (
+                "TOTP only",
+                theme::muted(),
+                "Use ⋮ → Refresh Session to set up push approvals.",
+            )
         };
 
         let formatted_code = if is_revealed {
@@ -517,6 +536,8 @@ impl MainWindow {
                             )
                             .child(
                                 div()
+                                    .id(("account-status", orig_idx))
+                                    .tooltip(tooltip(badge_hint))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
@@ -552,7 +573,7 @@ impl MainWindow {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.start_qr_scan(Some(key), window, cx);
                                         }))
-                                        .child("▣"),
+                                        .child(icons::qr()),
                                 )
                             })
                             .child(account_menu_button(
@@ -579,6 +600,11 @@ impl MainWindow {
                     .child(
                         div()
                             .id(("code-field", orig_idx))
+                            .tooltip(tooltip(if is_pinned {
+                                "Click to unpin, then move away to hide the code"
+                            } else {
+                                "Click to copy the code and keep it visible"
+                            }))
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
@@ -639,6 +665,7 @@ impl MainWindow {
                             .child(
                                 div()
                                     .id(("copy-code-btn", orig_idx))
+                                    .tooltip(tooltip("Copy the current six-digit code"))
                                     .h(px(28.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
@@ -659,7 +686,7 @@ impl MainWindow {
                                     }))
                                     .child("⧉ Copy"),
                             )
-                            .child(countdown_ring(rem_frac, rem_secs)),
+                            .child(countdown_ring(orig_idx, rem_frac, rem_secs)),
                     ),
             )
     }
@@ -669,6 +696,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-rereg-push", orig_idx),
                 "Re-register Push",
+                "Make this PC the push device for this account",
                 theme::accent(),
                 cx.listener(move |this, _, window, cx| {
                     this.menu_account = None;
@@ -678,6 +706,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-refresh-login", orig_idx),
                 "Refresh Session (Login)",
+                "Sign in again and keep the existing 2FA seed",
                 theme::text(),
                 cx.listener(move |this, _, window, cx| {
                     this.menu_account = None;
@@ -688,6 +717,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-view", orig_idx),
                 "View Seed",
+                "Reveal the secret used to generate codes",
                 theme::text(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
@@ -705,6 +735,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-copy-seed", orig_idx),
                 "Copy Seed",
+                "Copy the secret seed to the clipboard. Keep it private.",
                 theme::text(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
@@ -718,6 +749,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-share", orig_idx),
                 "Share Account",
+                "Export the seed and any saved session. Keep it private.",
                 theme::text(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
@@ -749,6 +781,7 @@ impl MainWindow {
             .child(menu_item(
                 ("m-remove", orig_idx),
                 "Remove",
+                "Review removal from this PC’s vault",
                 theme::danger(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
@@ -763,6 +796,19 @@ impl MainWindow {
                 }),
             ))
     }
+}
+
+fn vault_status(count: usize) -> impl IntoElement {
+    const HINT: &str = "Windows encrypts your saved accounts using DPAPI.";
+    let noun = if count == 1 { "account" } else { "accounts" };
+    div()
+        .id("dock-vault")
+        .aria_label(format!("{count} {noun}. {HINT}"))
+        .tooltip(tooltip(HINT))
+        .text_xs()
+        .text_color(theme::subtext())
+        .whitespace_nowrap()
+        .child(format!("🔒 {count} {noun}"))
 }
 
 fn account_menu_button(
@@ -822,11 +868,13 @@ fn account_menu_panel(index: usize) -> gpui::Stateful<gpui::Div> {
 fn menu_item(
     id: (&'static str, usize),
     label: &'static str,
+    hint: &'static str,
     color: gpui::Rgba,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
+        .tooltip(tooltip(hint))
         .px(px(12.0))
         .py(px(6.0))
         .text_xs()

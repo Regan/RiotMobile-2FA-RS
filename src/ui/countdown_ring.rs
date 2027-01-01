@@ -3,10 +3,11 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use gpui::{IntoElement, PathBuilder, canvas, div, point, prelude::*, px};
 
 use crate::ui::theme;
+use crate::ui::tooltip::tooltip;
 
 /// Renders a crisp 32x32 GPU-painted circular TOTP countdown ring with centered seconds.
 /// Shifts from cyan (`#5ce1e6`) to red (`#f06c75`) in the final 5 seconds.
-pub fn countdown_ring(remaining_frac: f32, remaining_secs: u64) -> impl IntoElement {
+pub fn countdown_ring(index: usize, remaining_frac: f32, remaining_secs: u64) -> impl IntoElement {
     let frac = remaining_frac.clamp(0.0, 1.0);
     let urgent = remaining_secs <= 5;
     let stroke_color = if urgent {
@@ -22,6 +23,8 @@ pub fn countdown_ring(remaining_frac: f32, remaining_secs: u64) -> impl IntoElem
     let track_color = theme::bar_track_hsla();
 
     div()
+        .id(("code-countdown", index))
+        .tooltip(tooltip("Seconds until the next code"))
         .relative()
         .w(px(32.0))
         .h(px(32.0))

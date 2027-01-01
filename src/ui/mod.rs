@@ -1,4 +1,5 @@
 pub mod countdown_ring;
+mod icons;
 pub mod main_window;
 pub mod mfa_prompt_window;
 pub mod modals;

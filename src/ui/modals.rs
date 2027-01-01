@@ -11,6 +11,7 @@ use crate::services::accounts::{AccountKey, Accounts};
 use crate::ui::main_window::MainWindow;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
+use crate::ui::tooltip::tooltip;
 use crate::version::VERSION;
 
 mod import_view;
@@ -194,6 +195,7 @@ fn modal_shell(title: impl Into<String>, cx: &mut Context<MainWindow>) -> gpui::
                 .child(
                     div()
                         .id("modal-x-close")
+                        .tooltip(tooltip("Close dialog"))
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(4.0))
@@ -497,6 +499,9 @@ fn render_qr_confirm(state: &QrConfirmState, cx: &mut Context<MainWindow>) -> im
                                         el.child(
                                             div()
                                                 .id("qr-confirm-map")
+                                                .tooltip(tooltip(
+                                                    "Open the sign-in location in Google Maps",
+                                                ))
                                                 .text_color(theme::accent())
                                                 .underline()
                                                 .cursor_pointer()
