@@ -6,3 +6,4 @@ pub mod qr_scanner_window;
 pub mod scrollbar;
 pub mod text_input;
 pub mod theme;
+mod tooltip;

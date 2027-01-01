@@ -4,6 +4,7 @@ use gpui::{
 };
 
 use crate::ui::theme;
+use crate::ui::tooltip::icon_button;
 
 mod buffer;
 #[cfg(test)]
@@ -95,20 +96,12 @@ impl TextInput {
     }
 
     fn clear_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("clear-search")
-            .role(gpui::Role::Button)
-            .aria_label("Clear search")
+        icon_button("clear-search", "Clear search")
             .flex_none()
             .size(px(24.0))
             .mr(px(4.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .justify_center()
             .text_base()
             .text_color(theme::subtext())
-            .cursor_pointer()
             .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
             .on_click(cx.listener(|input, _, window, cx| {
                 input.clear(cx);

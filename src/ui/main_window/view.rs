@@ -7,13 +7,26 @@ use crate::ui::countdown_ring::countdown_ring;
 use crate::ui::modals::render_modal_overlay;
 use crate::ui::scrollbar::vertical_scrollbar;
 use crate::ui::theme;
+use crate::ui::tooltip::{icon_button, tooltip};
+
+#[cfg(test)]
+mod menu_tests;
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (push_label, push_color) = match self.fcm_status {
-            FcmStatus::Connected => ("Push", theme::success()),
-            FcmStatus::Connecting | FcmStatus::Reconnecting => ("Syncing", theme::accent()),
-            FcmStatus::Offline => ("Offline", theme::muted()),
+        let (push_label, push_color, push_hint) = match self.fcm_status {
+            FcmStatus::Connected => ("Push", theme::success(), "Connected to push notifications"),
+            FcmStatus::Connecting => (
+                "Syncing",
+                theme::accent(),
+                "Connecting to push notifications",
+            ),
+            FcmStatus::Reconnecting => (
+                "Syncing",
+                theme::accent(),
+                "Reconnecting to push notifications",
+            ),
+            FcmStatus::Offline => ("Offline", theme::muted(), "Push offline. Codes still work."),
         };
 
         let q_lower = self.filter_query.trim().to_ascii_lowercase();
@@ -94,6 +107,9 @@ impl Render for MainWindow {
                             )
                             .child(
                                 div()
+                                    .id(("push-status", self.fcm_status as u32))
+                                    .aria_label(push_hint)
+                                    .tooltip(tooltip(push_hint))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
@@ -123,17 +139,11 @@ impl Render for MainWindow {
                             .gap(px(4.0))
                             .flex_none()
                             .child(
-                                div()
-                                    .id("title-min")
-                                    .w(px(26.0))
+                                icon_button("title-min", "Minimize")
                                     .h(px(24.0))
                                     .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .text_xs()
                                     .text_color(theme::muted())
-                                    .cursor_pointer()
                                     .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
                                     .on_click(|_, window, _| {
                                         window.minimize_window();
@@ -141,17 +151,11 @@ impl Render for MainWindow {
                                     .child("—"),
                             )
                             .child(
-                                div()
-                                    .id("title-close")
-                                    .w(px(26.0))
+                                icon_button("title-close", "Close")
                                     .h(px(24.0))
                                     .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .text_xs()
                                     .text_color(theme::muted())
-                                    .cursor_pointer()
                                     .hover(|s| s.bg(theme::danger_bg()).text_color(theme::danger()))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.hide_to_tray(window, cx);
@@ -347,20 +351,12 @@ impl Render for MainWindow {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("dock-settings")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(6.0))
+                                icon_button("dock-settings", "Settings")
                                     .bg(theme::btn_bg())
                                     .border_1()
                                     .border_color(theme::border_strong())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
                                     .text_xs()
                                     .text_color(theme::subtext())
-                                    .cursor_pointer()
                                     .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_settings_modal(cx);
@@ -547,20 +543,12 @@ impl MainWindow {
                             .flex_none()
                             .when(has_qr, |el| {
                                 el.child(
-                                    div()
-                                        .id(("card-qr", orig_idx))
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(6.0))
+                                    icon_button(("card-qr", orig_idx), "Scan QR for this account")
                                         .bg(theme::btn_bg())
                                         .border_1()
                                         .border_color(theme::border_strong())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
                                         .text_xs()
                                         .text_color(theme::accent())
-                                        .cursor_pointer()
                                         .hover(|s| {
                                             s.bg(theme::btn_hover()).border_color(theme::accent())
                                         })
@@ -570,29 +558,15 @@ impl MainWindow {
                                         .child("▣"),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id(("card-menu-btn", orig_idx))
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(theme::muted())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.menu_account =
-                                            (this.menu_account != Some(id)).then_some(id);
-                                        cx.notify();
-                                    }))
-                                    .child("⋮"),
-                            ),
+                            .child(account_menu_button(
+                                orig_idx,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.menu_account =
+                                        (this.menu_account != Some(id)).then_some(id);
+                                    cx.notify();
+                                }),
+                                menu_open.then(|| Self::account_menu(orig_idx, key, cx)),
+                            )),
                     ),
             )
             // Bottom Row: Code Field (hover-only peek + click to pin/hide) | Copy Button + Countdown Ring
@@ -691,126 +665,161 @@ impl MainWindow {
                             .child(countdown_ring(rem_frac, rem_secs)),
                     ),
             )
-            // Popover Card Action Menu (deferred so it always paints above sibling cards)
-            .when(menu_open, |el| {
-                el.child(gpui::deferred(
-                    div()
-                        .id(("card-menu-pop", orig_idx))
-                        .absolute()
-                        .right(px(10.0))
-                        .top(px(38.0))
-                        .w(px(184.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
-                        .bg(theme::title_bg())
-                        .border_1()
-                        .border_color(theme::border_strong())
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(menu_item(
-                            ("m-rereg-push", orig_idx),
-                            "Re-register Push",
-                            theme::accent(),
-                            cx.listener(move |this, _, window, cx| {
-                                this.menu_account = None;
-                                this.reregister_push_single(key, window, cx);
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-refresh-login", orig_idx),
-                            "Refresh Session (Login)",
-                            theme::text(),
-                            cx.listener(move |this, _, window, cx| {
-                                this.menu_account = None;
-                                this.refresh_session_via_login(key, window, cx);
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
-                        .child(menu_item(
-                            ("m-view", orig_idx),
-                            "View Seed",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.menu_account = None;
-                                let Some(account) = this.accounts.lookup(key) else {
-                                    return;
-                                };
-                                this.modal = Some(ActiveModal::ViewSeed {
-                                    name: account.name.clone(),
-                                    seed: account.seed.clone(),
-                                    copied: false,
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-copy-seed", orig_idx),
-                            "Copy Seed",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.menu_account = None;
-                                let Some(account) = this.accounts.lookup(key) else {
-                                    return;
-                                };
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    account.seed.clone(),
-                                ));
-                                this.show_toast("Copied Base32 seed", cx);
-                            }),
-                        ))
-                        .child(menu_item(
-                            ("m-share", orig_idx),
-                            "Share Account",
-                            theme::text(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.menu_account = None;
-                                let Some(account) = this.accounts.lookup(key) else {
-                                    return;
-                                };
-                                match export_account(account) {
-                                    Ok(code) => {
-                                        this.modal = Some(ActiveModal::Share {
-                                            name: account.name.clone(),
-                                            code,
-                                            copied: false,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        this.modal = Some(ActiveModal::Error {
-                                            title: "Share Failed".to_string(),
-                                            message: err.to_string(),
-                                            details: String::new(),
-                                            expanded: false,
-                                            copied: false,
-                                        });
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
-                        .child(menu_item(
-                            ("m-remove", orig_idx),
-                            "Remove",
-                            theme::danger(),
-                            cx.listener(move |this, _, _, cx| {
-                                this.menu_account = None;
-                                let Some(account) = this.accounts.lookup(key) else {
-                                    return;
-                                };
-                                this.modal = Some(ActiveModal::RemoveConfirm {
-                                    key,
-                                    name: account.name.clone(),
-                                });
-                                cx.notify();
-                            }),
-                        )),
-                ))
-            })
     }
+
+    fn account_menu(orig_idx: usize, key: AccountKey, cx: &mut Context<Self>) -> impl IntoElement {
+        account_menu_panel(orig_idx)
+            .child(menu_item(
+                ("m-rereg-push", orig_idx),
+                "Re-register Push",
+                theme::accent(),
+                cx.listener(move |this, _, window, cx| {
+                    this.menu_account = None;
+                    this.reregister_push_single(key, window, cx);
+                }),
+            ))
+            .child(menu_item(
+                ("m-refresh-login", orig_idx),
+                "Refresh Session (Login)",
+                theme::text(),
+                cx.listener(move |this, _, window, cx| {
+                    this.menu_account = None;
+                    this.refresh_session_via_login(key, window, cx);
+                }),
+            ))
+            .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
+            .child(menu_item(
+                ("m-view", orig_idx),
+                "View Seed",
+                theme::text(),
+                cx.listener(move |this, _, _, cx| {
+                    this.menu_account = None;
+                    let Some(account) = this.accounts.lookup(key) else {
+                        return;
+                    };
+                    this.modal = Some(ActiveModal::ViewSeed {
+                        name: account.name.clone(),
+                        seed: account.seed.clone(),
+                        copied: false,
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(menu_item(
+                ("m-copy-seed", orig_idx),
+                "Copy Seed",
+                theme::text(),
+                cx.listener(move |this, _, _, cx| {
+                    this.menu_account = None;
+                    let Some(account) = this.accounts.lookup(key) else {
+                        return;
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(account.seed.clone()));
+                    this.show_toast("Copied Base32 seed", cx);
+                }),
+            ))
+            .child(menu_item(
+                ("m-share", orig_idx),
+                "Share Account",
+                theme::text(),
+                cx.listener(move |this, _, _, cx| {
+                    this.menu_account = None;
+                    let Some(account) = this.accounts.lookup(key) else {
+                        return;
+                    };
+                    match export_account(account) {
+                        Ok(code) => {
+                            this.modal = Some(ActiveModal::Share {
+                                name: account.name.clone(),
+                                code,
+                                copied: false,
+                            });
+                        }
+                        Err(err) => {
+                            this.modal = Some(ActiveModal::Error {
+                                title: "Share Failed".to_string(),
+                                message: err.to_string(),
+                                details: String::new(),
+                                expanded: false,
+                                copied: false,
+                            });
+                        }
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
+            .child(menu_item(
+                ("m-remove", orig_idx),
+                "Remove",
+                theme::danger(),
+                cx.listener(move |this, _, _, cx| {
+                    this.menu_account = None;
+                    let Some(account) = this.accounts.lookup(key) else {
+                        return;
+                    };
+                    this.modal = Some(ActiveModal::RemoveConfirm {
+                        key,
+                        name: account.name.clone(),
+                    });
+                    cx.notify();
+                }),
+            ))
+    }
+}
+
+fn account_menu_button(
+    index: usize,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    menu: Option<impl IntoElement>,
+) -> impl IntoElement {
+    use gpui::{Anchor, AnchoredPositionMode, Bounds, anchored, deferred, point, size};
+
+    let side = px(26.0);
+    div()
+        .relative()
+        .size(side)
+        .flex()
+        .child(
+            icon_button(("card-menu-btn", index), "Account actions")
+                .size_full()
+                .text_sm()
+                .text_color(theme::muted())
+                .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(on_click)
+                .child("⋮"),
+        )
+        .when_some(menu, |el, menu| {
+            // Keep the menu attached to the scrolling button and flip above it when needed.
+            el.child(deferred(
+                anchored()
+                    .position_mode(AnchoredPositionMode::Local)
+                    .attach(
+                        Bounds::new(Default::default(), size(side, side)),
+                        Anchor::BottomRight,
+                    )
+                    .anchor(Anchor::TopRight)
+                    .offset(point(px(0.0), px(4.0)))
+                    .child(menu),
+            ))
+        })
+}
+
+fn account_menu_panel(index: usize) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("card-menu-pop", index))
+        .flex_none()
+        .occlude()
+        .w(px(184.0))
+        .py(px(4.0))
+        .rounded(px(8.0))
+        .bg(theme::title_bg())
+        .border_1()
+        .border_color(theme::border_strong())
+        .flex()
+        .flex_col()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 fn menu_item(
