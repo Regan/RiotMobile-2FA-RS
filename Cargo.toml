@@ -1,6 +1,6 @@
 [package]
 name = "riot-mobile-2fa-rs"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Lightweight, fast native Windows desktop Riot Mobile 2FA client written in Rust + GPUI with Windows DPAPI vault encryption."
 license = "MIT"
