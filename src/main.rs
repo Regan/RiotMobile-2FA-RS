@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, MenuItem, Point, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    prelude::*, px, size,
+    App, MenuItem, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, actions, prelude::*, px,
+    size,
 };
 use gpui_platform::application;
 use gpui_tray::{Icon, Tray};
@@ -19,7 +19,7 @@ use riot_mobile_2fa_rs::platform::autostart::is_autostart_enabled;
 use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
 };
-use riot_mobile_2fa_rs::platform::window_ext::set_app_user_model_id;
+use riot_mobile_2fa_rs::platform::window_ext::{TrayWindow, set_app_user_model_id};
 use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow, WindowDependencies};
 use riot_mobile_2fa_rs::ui::theme::{MAIN_WIN_H, MAIN_WIN_W, load_embedded_icon_rgba};
 use riot_mobile_2fa_rs::version::{APP_NAME, APP_USER_MODEL_ID};
@@ -171,18 +171,7 @@ fn main() {
 }
 
 fn main_window_options(cx: &App, start_minimized: bool) -> WindowOptions {
-    // Fixed-size 420x520 Tray Companion window positioned in DPI-aware GPUI logical coords
-    let bounds = if let Some(display) = cx.primary_display() {
-        let db = display.bounds();
-        let margin = px(16.0);
-        let taskbar_clearance = px(56.0);
-        let x = (db.right() - px(MAIN_WIN_W) - margin).max(db.left() + margin);
-        let y = (db.bottom() - px(MAIN_WIN_H) - taskbar_clearance).max(db.top() + margin);
-        Bounds::new(Point::new(x, y), size(px(MAIN_WIN_W), px(MAIN_WIN_H)))
-    } else {
-        Bounds::centered(None, size(px(MAIN_WIN_W), px(MAIN_WIN_H)), cx)
-    };
-
+    let bounds = TrayWindow::bounds(cx, size(px(MAIN_WIN_W), px(MAIN_WIN_H)));
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -190,6 +179,7 @@ fn main_window_options(cx: &App, start_minimized: bool) -> WindowOptions {
             appears_transparent: true,
             traffic_light_position: None,
         }),
+        is_movable: false,
         is_resizable: false,
         is_minimizable: true,
         focus: !start_minimized,
@@ -235,45 +225,103 @@ fn build_tray(cx: &mut App, debug_enabled: bool) -> Option<Tray> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riot_mobile_2fa_rs::platform::window_ext::{
-        TrayWindow, hide_window, hwnd_from_gpui_window,
+    use riot_mobile_2fa_rs::platform::window_ext::{hide_window, hwnd_from_gpui_window};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowPos,
     };
 
     #[test]
     #[ignore = "briefly shows a blank GPUI window on a Windows desktop"]
     fn tray_startup_uses_compact_bounds_on_first_and_later_shows() {
         let (tx, rx) = std::sync::mpsc::channel();
+        let previous = unsafe { GetForegroundWindow() };
         application().run(move |cx| {
             cx.set_quit_mode(QuitMode::Explicit);
             let options = main_window_options(cx, true);
+            assert!(!options.is_movable);
+            let work = cx.primary_display().unwrap().visible_bounds();
             let mut tray = TrayWindow::new(!options.show);
-            let open = cx.open_window(options, |_, cx| cx.new(|_| gpui::Empty));
+            let open = cx.open_window(options, |window, cx| {
+                cx.new(|cx| {
+                    TrayWindow::observe(window, cx, |_, hwnd, _| hide_window(hwnd));
+                    gpui::Empty
+                })
+            });
             cx.spawn(async move |cx| {
                 let handle = open.await.unwrap();
-                for show in [true, false, true, false] {
-                    cx.update_window(handle.into(), |_, window, _| {
-                        if show {
-                            tray.show(window);
-                        } else {
-                            hide_window(hwnd_from_gpui_window(window).unwrap());
-                        }
-                    })
+                let hwnd = cx
+                    .update_window(handle.into(), |_, w, _| hwnd_from_gpui_window(w).unwrap())
                     .unwrap();
+                #[derive(Debug)]
+                enum Step {
+                    Show,
+                    SwitchAway,
+                    MoveAndShow,
+                    Minimize,
+                    Close,
+                }
+                use Step::*;
+                for step in [Show, SwitchAway, MoveAndShow, Minimize, Show, Close] {
+                    if matches!(step, MoveAndShow) {
+                        // Simulate Windows moving the hidden window between tray activations.
+                        unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                None,
+                                25,
+                                25,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    match step {
+                        Show | MoveAndShow => cx
+                            .update_window(handle.into(), |_, w, _| tray.show(w))
+                            .unwrap(),
+                        SwitchAway => unsafe {
+                            let _ = SetForegroundWindow(previous);
+                        },
+                        Minimize => cx
+                            .update_window(handle.into(), |_, w, _| w.minimize_window())
+                            .unwrap(),
+                        Close => hide_window(hwnd),
+                    }
+                    let mut ready = false;
                     for _ in 0..100 {
                         cx.background_executor()
                             .timer(Duration::from_millis(10))
                             .await;
-                        let visible = cx
-                            .update_window(handle.into(), |_, w, _| w.is_visible())
+                        ready = cx
+                            .update_window(handle.into(), |_, w, _| match step {
+                                Show | MoveAndShow => {
+                                    w.is_window_active()
+                                        && w.is_visible()
+                                        && near_tray(w.bounds(), work)
+                                }
+                                Minimize => {
+                                    !w.is_visible()
+                                        && unsafe {
+                                            IsIconic(hwnd).as_bool()
+                                                && IsWindowVisible(hwnd).as_bool()
+                                        }
+                                }
+                                SwitchAway | Close => {
+                                    !w.is_visible() && !unsafe { IsWindowVisible(hwnd).as_bool() }
+                                }
+                            })
                             .unwrap();
-                        if visible == show {
+                        if ready {
                             break;
                         }
                     }
-                    let state = cx
-                        .update_window(handle.into(), |_, w, _| (w.is_visible(), w.viewport_size()))
+                    let bounds = cx
+                        .update_window(handle.into(), |_, w, _| w.bounds())
                         .unwrap();
-                    tx.send(state).unwrap();
+                    tx.send((step, ready, bounds)).unwrap();
                 }
                 cx.update_window(handle.into(), |_, window, _| window.remove_window())
                     .unwrap();
@@ -282,14 +330,17 @@ mod tests {
             .detach();
         });
         let states: Vec<_> = rx.try_iter().collect();
-        assert_eq!(states.len(), 4);
-        assert!(!states[1].0);
-        assert!(!states[3].0);
-        for (visible, viewport) in [states[0], states[2]] {
-            assert!(visible);
-            // Fractional display scaling may round the physical client size.
-            assert!((f32::from(viewport.width) - MAIN_WIN_W).abs() <= 1.0);
-            assert!((f32::from(viewport.height) - MAIN_WIN_H).abs() <= 1.0);
+        assert_eq!(states.len(), 6);
+        for (step, ready, bounds) in states {
+            assert!(ready, "tray step {step:?} timed out at {bounds:?}");
         }
+    }
+
+    fn near_tray(actual: gpui::Bounds<gpui::Pixels>, work: gpui::Bounds<gpui::Pixels>) -> bool {
+        // Allow one logical pixel for fractional display scaling.
+        (actual.size.width - px(MAIN_WIN_W)).abs() <= px(1.0)
+            && (actual.size.height - px(MAIN_WIN_H)).abs() <= px(1.0)
+            && (work.right() - actual.right() - px(12.0)).abs() <= px(1.0)
+            && (work.bottom() - actual.bottom() - px(12.0)).abs() <= px(1.0)
     }
 }

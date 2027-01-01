@@ -37,11 +37,11 @@ The app uses concrete clients at startup. Narrow interfaces make failure cases t
 1. [`SingleInstanceGuard`](../src/platform/single_instance.rs) uses a named mutex. A second launch sends a wake-up request over a named pipe and exits. The first process routes it through the same `AppCommand::ShowMainWindow` path as the tray.
 2. A missing vault starts empty. If the existing vault is locked, corrupt, or unreadable, startup stops before background writers start. Unreadable settings fall back to defaults for that session.
 3. [Windows autostart](../src/platform/autostart.rs) records the current executable with `--minimized`. Both `--minimized` and `--tray` request a hidden start. If tray creation fails, the main window opens visibly.
-4. `main_window_options` requests a fixed 420 × 520 window in GPUI logical pixels near the lower-right corner of the primary display. The fallback is a centered window.
+4. `main_window_options` disables dragging and resizing for the main window. It places the 420 × 520 flyout 12 logical pixels from the bottom and right edges of the primary display’s work area, which excludes the taskbar.
 
-The distinction between **initial placement** and **current visibility** matters. A hidden window still has its Windows default bounds until GPUI applies its pending placement. [`TrayWindow::show`](../src/platform/window_ext.rs) calls `activate_window()` on the first reveal after a hidden start. Calling Win32 show directly at this point can expose a nearly full-screen window. Later restores use the native handle to show and focus the window where the user left it.
+[`TrayWindow::show`](../src/platform/window_ext.rs) calls `activate_window()` on the first reveal after a hidden start so GPUI applies its pending placement. Later restores use the native handle. On activation or a window move, `TrayWindow::observe` checks the work area and schedules any position correction after the GPUI update to avoid re-entering it through `WM_MOVE`.
 
-[`hide_to_tray`](../src/ui/main_window/window_state.rs) clears pinned and hovered codes, closes import, seed, and share dialogs, and hides the window. If there is no usable tray or window handle, it quits. While hidden, the main window skips countdown updates. Restoring it runs an immediate tick. **Quit** stops push delivery and exits GPUI, then the entry point releases the instance guard and shuts down Tokio.
+When another app takes focus, the [main window](../src/ui/main_window/window_state.rs) hides to the tray. Taskbar minimization, in-app windows, sign-in, and QR scanning are exempt. Both auto-hide and **Close** mask codes and close seed and share dialogs. Only **Close** discards an import in progress. Without a usable tray, auto-hide is disabled and **Close** exits the app. While hidden, the main window skips countdown updates. Restoring it runs an immediate tick.
 
 ## Account changes and persistence
 
@@ -103,4 +103,4 @@ cargo test --locked --bin RiotMobile-2FA-RS tray_startup_uses_compact_bounds -- 
 ```
 
 - The [input test](../src/ui/text_input/scroll_tests.rs) exercises [scrollbar dragging](../src/ui/scrollbar.rs) away from the track, mouse release, and [search input](../src/ui/text_input.rs) scrolling, focus, and clearing.
-- The [tray test](../src/main.rs) opens a blank GPUI window with the production startup options, shows it twice with a hide between shows, and checks both viewport sizes within one logical pixel. It does not start the account services or exercise Windows sign-in itself.
+- The [tray test](../src/main.rs) uses a blank GPUI window. It checks the first reveal, switching to another app, restoring after a forced move, taskbar minimization, and closing to the tray. It runs without account services or a Windows restart.

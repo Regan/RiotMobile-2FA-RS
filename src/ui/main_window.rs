@@ -136,6 +136,7 @@ impl MainWindow {
         };
 
         let weak_self = cx.entity().downgrade();
+        TrayWindow::observe(window, cx, Self::dismiss_on_focus_loss);
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.scroll_state.cancel_drag();

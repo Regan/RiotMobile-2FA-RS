@@ -1,4 +1,4 @@
-use gpui::{ClipboardItem, Context, Render, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Render, Window, div, prelude::*, px};
 
 use super::{AccountKey, ActiveModal, FcmStatus, ImportTab, MainWindow};
 use crate::core::auth_totp::format_code_spaced;
@@ -61,8 +61,6 @@ impl Render for MainWindow {
                 }),
             )
             // 1. Custom Frameless Draggable Titlebar (36px)
-            // Note: WindowControlArea::Drag MUST only cover the left drag strip, NOT the
-            // minimize/close buttons, otherwise Windows WM_NCHITTEST treats button clicks as drags.
             .child(
                 div()
                     .flex()
@@ -81,7 +79,6 @@ impl Render for MainWindow {
                             .pl(px(12.0))
                             .items_center()
                             .gap(px(8.0))
-                            .window_control_area(WindowControlArea::Drag)
                             .child(
                                 div()
                                     .w(px(18.0))

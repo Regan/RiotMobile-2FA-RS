@@ -39,7 +39,8 @@ $actual -eq $expected
 - **Codes** change every 30 seconds. Click a revealed code again to unpin it. Hiding the window in the tray also clears pins.
 - **Scan QR** scans a Riot sign-in code displayed on your screen. Choose an account after scanning, or start from a card’s QR button to select the account first. Review the request before confirming.
 - **Push prompts** appear even when the main window is hidden. Check the account, time, and location. Choose **Refuse** for an unexpected request.
-- **Minimize** sends the app to the taskbar. **Close** hides it in the system tray. Launching the executable again brings the running instance forward. If the tray icon cannot be created, the window opens visibly and closing it exits the app.
+- **Tray window** stays above the system tray. Click another app to hide it, then choose **Show** from the tray menu to reopen it. Switching away to copy a share code keeps your import in progress.
+- **Minimize** sends the app to the taskbar. **Close** hides it in the tray and closes the import dialog. If the tray icon cannot be created, the window stays open when you switch apps and **Close** exits it.
 
 ## Troubleshooting
 

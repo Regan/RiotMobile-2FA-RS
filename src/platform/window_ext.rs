@@ -1,14 +1,17 @@
 //! Native Windows HWND helpers for GPUI windows (topmost, hide/show, exclude-from-capture,
 //! screen-space client bounds, and AppUserModelID).
 
+use gpui::{App, Bounds, Context, Pixels, Size, Window, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HWND_NOTOPMOST, HWND_TOPMOST, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindowAsync, SystemParametersInfoW, WINDOW_DISPLAY_AFFINITY,
+    GetClientRect, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindowAsync, WINDOW_DISPLAY_AFFINITY,
 };
 use windows::core::HSTRING;
 
@@ -74,6 +77,54 @@ pub struct TrayWindow {
 }
 
 impl TrayWindow {
+    pub fn bounds(cx: &App, size: Size<Pixels>) -> Bounds<Pixels> {
+        match cx.primary_display() {
+            Some(display) => flyout_bounds(display.visible_bounds(), size),
+            None => Bounds::centered(None, size, cx),
+        }
+    }
+
+    pub fn observe<T: 'static>(
+        window: &mut Window,
+        cx: &Context<T>,
+        dismiss: impl Fn(&mut T, HWND, &mut Context<T>) + 'static,
+    ) {
+        cx.observe_window_activation(window, move |view, window, cx| {
+            if !window.is_window_active()
+                && let Some(hwnd) = hwnd_from_gpui_window(window)
+                && is_shown(hwnd)
+                && !app_has_foreground()
+            {
+                dismiss(view, hwnd, cx);
+            }
+        })
+        .detach();
+
+        // GPUI reports bounds on activation and after Windows moves the window.
+        cx.observe_window_bounds(window, |_, window, cx| {
+            let Some(hwnd) = hwnd_from_gpui_window(window) else {
+                return;
+            };
+            if !is_shown(hwnd) {
+                return;
+            }
+            let target = Self::bounds(cx, window.viewport_size()).origin;
+            // The target display can have a different scale after a monitor change.
+            let scale = primary_scale().unwrap_or_else(|| window.scale_factor());
+            let x = (f32::from(target.x) * scale).round() as i32;
+            let y = (f32::from(target.y) * scale).round() as i32;
+            // WM_MOVE re-enters GPUI. Run the move after the current update has returned.
+            cx.foreground_executor()
+                .spawn(async move {
+                    if is_shown(hwnd) {
+                        move_client_to(hwnd, x, y);
+                    }
+                })
+                .detach();
+        })
+        .detach();
+    }
+
     pub fn new(start_hidden: bool) -> Self {
         Self {
             initial_placement_pending: start_hidden,
@@ -86,7 +137,6 @@ impl TrayWindow {
         if std::mem::take(&mut self.initial_placement_pending) {
             window.activate_window();
         } else if let Some(hwnd) = hwnd_from_gpui_window(window) {
-            // After initial placement, reveal the existing window where the user left it.
             show_and_focus_window(hwnd);
         }
     }
@@ -128,20 +178,74 @@ pub fn client_rect_in_screen_pixels(hwnd: HWND) -> Option<(i32, i32, i32, i32)> 
     }
 }
 
-/// Returns primary monitor work-area bottom-right coordinates suitable for placing a tray flyout.
-pub fn tray_flyout_origin(window_w: f32, window_h: f32) -> Option<(f32, f32)> {
+fn flyout_bounds(work: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
+    let margin = px(12.0);
+    let x = (work.right() - size.width - margin).max(work.left());
+    let y = (work.bottom() - size.height - margin).max(work.top());
+    Bounds::new(point(x, y), size)
+}
+
+fn primary_scale() -> Option<f32> {
+    let mut dpi_x = 0;
+    let mut dpi_y = 0;
     unsafe {
-        let mut rc = RECT::default();
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&mut rc as *mut RECT).cast()),
-            Default::default(),
-        )
-        .ok()?;
-        let margin = 12.0;
-        let x = (rc.right as f32 - window_w - margin).max(rc.left as f32 + margin);
-        let y = (rc.bottom as f32 - window_h - margin).max(rc.top as f32 + margin);
-        Some((x, y))
+        let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).ok()?;
+    }
+    Some(dpi_x as f32 / 96.0)
+}
+
+fn is_shown(hwnd: HWND) -> bool {
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// A scanner, approval prompt or file picker can take focus within this process.
+fn app_has_foreground() -> bool {
+    let mut process = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+    }
+    process == std::process::id()
+}
+
+fn move_client_to(hwnd: HWND, x: i32, y: i32) {
+    let Some((left, top, _, _)) = client_rect_in_screen_pixels(hwnd) else {
+        return;
+    };
+    if (left, top) == (x, y) {
+        return;
+    }
+    // SetWindowPos positions the outer frame, including any invisible borders.
+    let mut frame = RECT::default();
+    unsafe {
+        if GetWindowRect(hwnd, &mut frame).is_ok() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                frame.left + x - left,
+                frame.top + y - top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    #[test]
+    fn flyout_respects_the_work_area_and_clamps_on_small_displays() {
+        let window = size(px(420.0), px(520.0));
+        let work = Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1010.0)));
+        let bounds = flyout_bounds(work, window);
+        assert_eq!(bounds.right(), px(1908.0));
+        assert_eq!(bounds.bottom(), px(998.0));
+
+        let small = Bounds::new(point(px(42.0), px(20.0)), window);
+        assert_eq!(flyout_bounds(small, window), small);
     }
 }
