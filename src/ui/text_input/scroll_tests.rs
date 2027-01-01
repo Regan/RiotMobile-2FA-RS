@@ -36,10 +36,15 @@ impl Render for List {
 #[ignore = "requires a Windows desktop with a graphics device"]
 fn scrollbar_drag_and_filter_wheel() {
     let (send, receive) = std::sync::mpsc::channel();
+    let (changes, queries) = std::sync::mpsc::channel();
     gpui_platform::application().run(move |cx: &mut App| {
         let state = ScrollbarState::new();
         let handle = state.handle.clone();
-        let input = cx.new(|cx| TextInput::new("Filter accounts…", cx));
+        let input = cx.new(|cx| {
+            TextInput::search("Search accounts…", cx).with_on_change(move |value, _, _| {
+                changes.send(value.to_owned()).unwrap();
+            })
+        });
         let scroll = input.read(cx).scroll.clone();
         let focus = input.read(cx).focus_handle.clone();
         let field = input.clone();
@@ -136,6 +141,35 @@ fn scrollbar_drag_and_filter_wheel() {
                 scroll.set_offset(Default::default());
                 window.dispatch_event(wheel(), cx);
                 draw(window, cx);
+                let filter_x = scroll.offset().x;
+
+                let mut click = |position| {
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Left,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    draw(window, cx);
+                    (focus.is_focused(window), field.read(cx).value().len())
+                };
+                let outside = click(pos(55.0, 50.0));
+                let clear_point = point(scroll.bounds().right() + px(12.0), position.y);
+                let cleared = click(clear_point);
+                let outside_again = click(pos(55.0, 50.0));
+                let inside = click(position);
                 send.send((
                     max,
                     sideways,
@@ -144,7 +178,8 @@ fn scrollbar_drag_and_filter_wheel() {
                     released,
                     placeholder,
                     caret_offset,
-                    scroll.offset().x,
+                    filter_x,
+                    [outside, cleared, outside_again, inside],
                 ))
                 .unwrap();
             })
@@ -153,7 +188,7 @@ fn scrollbar_drag_and_filter_wheel() {
         })
         .detach();
     });
-    let (max, sideways, down, up, released, placeholder, caret_offset, filter_x) =
+    let (max, sideways, down, up, released, placeholder, caret_offset, filter_x, clicks) =
         receive.recv().unwrap();
     assert_eq!(max, px(600.0));
     assert_eq!(sideways, px(0.0));
@@ -166,4 +201,6 @@ fn scrollbar_drag_and_filter_wheel() {
         "long inputs must still follow the caret"
     );
     assert_eq!(filter_x, px(0.0));
+    assert_eq!(clicks, [(false, 100), (true, 0), (false, 0), (true, 0)]);
+    assert_eq!(queries.try_iter().collect::<Vec<_>>(), [""]);
 }

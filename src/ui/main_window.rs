@@ -150,7 +150,7 @@ impl MainWindow {
         });
         let filter_input = cx.new(|cx| {
             let weak = weak_self.clone();
-            TextInput::new("Filter accounts…", cx).with_on_change(move |val, _win, cx| {
+            TextInput::search("Search accounts…", cx).with_on_change(move |val, _win, cx| {
                 let q = val.to_string();
                 let _ = weak.update(cx, |this, cx| {
                     this.filter_query = q;

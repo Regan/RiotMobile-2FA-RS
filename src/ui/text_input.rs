@@ -19,6 +19,7 @@ pub struct TextInput {
     scroll: ScrollHandle,
     reveal_caret: bool,
     placeholder: SharedString,
+    search: bool,
     multiline: bool,
     min_height: Pixels,
     on_change: Option<InputCallback>,
@@ -33,10 +34,18 @@ impl TextInput {
             scroll: ScrollHandle::new(),
             reveal_caret: false,
             placeholder: placeholder.into(),
+            search: false,
             multiline: false,
             min_height: px(32.0),
             on_change: None,
             on_submit: None,
+        }
+    }
+
+    pub(super) fn search(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self {
+            search: true,
+            ..Self::new(placeholder, cx)
         }
     }
 
@@ -77,6 +86,36 @@ impl TextInput {
         self.buffer.clear();
         self.scroll.set_offset(Default::default());
         cx.notify();
+    }
+
+    fn notify_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = &self.on_change {
+            cb(self.value(), window, cx);
+        }
+    }
+
+    fn clear_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("clear-search")
+            .role(gpui::Role::Button)
+            .aria_label("Clear search")
+            .flex_none()
+            .size(px(24.0))
+            .mr(px(4.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_base()
+            .text_color(theme::subtext())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::btn_hover()).text_color(theme::text()))
+            .on_click(cx.listener(|input, _, window, cx| {
+                input.clear(cx);
+                input.notify_change(window, cx);
+                window.focus(&input.focus_handle, cx);
+            }))
+            .child("×")
     }
 
     fn handle_key_down(
@@ -142,8 +181,8 @@ impl TextInput {
 
         cx.stop_propagation();
         self.reveal_caret = true;
-        if changed && let Some(cb) = &self.on_change {
-            cb(self.value(), window, cx);
+        if changed {
+            self.notify_change(window, cx);
         }
         cx.notify();
     }
@@ -188,11 +227,10 @@ impl Render for TextInput {
         let reveal = std::mem::take(&mut self.reveal_caret);
         let scroll = self.scroll.clone();
 
-        div()
-            .id("text-input")
-            .track_focus(&self.focus_handle)
+        // Only the text viewport scrolls. The clear button stays in the field frame.
+        let content = div()
+            .id("text-viewport")
             .track_scroll(&scroll)
-            .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |input, ev: &gpui::MouseDownEvent, window, cx| {
@@ -207,26 +245,18 @@ impl Render for TextInput {
             )
             .flex()
             .when(self.multiline, |el| {
-                el.items_start()
-                    .py(px(8.0))
-                    .h(self.min_height)
-                    .overflow_y_scroll()
+                el.items_start().py(px(8.0)).overflow_y_scroll()
             })
             .when(!self.multiline, |el| {
                 el.items_center()
                     .py(px(6.0))
-                    .min_h(self.min_height)
                     .overflow_x_scroll()
                     // A vertical wheel must not pan a single-line field sideways.
                     .restrict_scroll_to_axis()
             })
-            .w_full()
+            .flex_1()
             .min_w_0()
             .px(px(10.0))
-            .bg(theme::card_bg())
-            .border_1()
-            .border_color(border_col)
-            .rounded(px(8.0))
             .cursor_text()
             .text_xs()
             .child(
@@ -277,6 +307,37 @@ impl Render for TextInput {
                     // overlay also counts as scrollable content inside the padding.
                     .absolute()
                     .size(px(0.0)),
+                )
+            });
+
+        div()
+            .id("text-input")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .when(self.search, |el| {
+                el.on_mouse_down_out(cx.listener(|input, _, window, cx| {
+                    if input.focus_handle.is_focused(window) {
+                        window.blur(cx);
+                    }
+                }))
+            })
+            .flex()
+            .w_full()
+            .min_w_0()
+            .when(self.multiline, |el| el.h(self.min_height))
+            .when(!self.multiline, |el| el.min_h(self.min_height))
+            .bg(theme::card_bg())
+            .border_1()
+            .border_color(border_col)
+            .rounded(px(8.0))
+            .child(content)
+            .when(self.search && !empty, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .child(self.clear_button(cx)),
                 )
             })
     }
