@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.1.6](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.6) — 2027-01-01
+
+### Changed
+
+- The main window stays above the Windows system tray. Dragging is disabled, and reopening the window restores its position using the primary display’s work area and scaling.
+- Switching to another app hides the main window and masks revealed codes. Push notifications continue, and an import in progress stays open when you return.
+- **Minimize** still sends the window to the taskbar. Browser sign-in, QR scanning, and in-app prompts can take focus without dismissing the main window.
+
 ## [v0.1.5](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.5) — 2027-01-01
 
 ### Fixed
