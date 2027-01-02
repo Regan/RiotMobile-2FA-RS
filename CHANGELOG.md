@@ -1,5 +1,22 @@
 # Changelog
 
+## [v1.0.0-rc.1](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0-rc.1) — 2027-01-02 *(Pre-release)*
+
+### Added
+
+- **Per-user Windows installer (`RiotMobile-2FA-RS-setup.exe`)**: Installs to `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` with no administrator prompt, registers a Start Menu shortcut with `AppUserModelID` (`regan.riotmobile2fa.rs`) for native Windows toast branding, offers optional desktop shortcut and auto-start tasks, cleanly stops any running tray copy via `--quit` during upgrades/uninstalls, and preserves `%APPDATA%\RiotMobile-2FA-RS` on uninstall by default.
+- **Edition-aware in-app updater**: Installed copies automatically download and silently apply `RiotMobile-2FA-RS-setup.exe`; portable copies automatically download `RiotMobile-2FA-RS-portable.exe` and perform the native in-place binary swap.
+- **Build provenance & repository polish**: Release builds now publish GitHub Build Provenance Attestations alongside `.sha256` checksums, embed full Windows PE version metadata, pin `gpui-tray` to an exact commit revision, and add `SECURITY.md`, Dependabot, and structured bug report templates.
+- **Settings UX**: Added tooltips across Settings buttons and replaced the compact update button with a clearer **SOFTWARE UPDATES → Check for updates** section.
+
+### Changed
+
+- **Portable release naming**: Renamed the standalone GitHub Release executable to `RiotMobile-2FA-RS-portable.exe` (+ `RiotMobile-2FA-RS-portable.exe.sha256`) to clearly distinguish it from the installer (`RiotMobile-2FA-RS-setup.exe`).
+
+### Fixed
+
+- **NVIDIA ShadowPlay / Instant Replay**: Removed `WDA_EXCLUDEFROMCAPTURE` from the QR scanner overlay (keeping an ultra-light translucent viewport instead) so opening the QR scanner no longer triggers NVIDIA DRM protection or disables Instant Replay.
+
 ## [v0.4.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.4.0) — 2027-01-02
 
 ### Changed
