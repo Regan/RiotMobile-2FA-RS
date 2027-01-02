@@ -18,6 +18,7 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitFo
 use crate::version::{GITHUB_REPO, VERSION};
 
 const WAIT_PID_FLAG: &str = "--wait-pid";
+const UPDATE_TEMP_DIR_PREFIX: &str = "riotmobile2fa-update-";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -249,7 +250,7 @@ async fn download_update_inner(
 
     let dest_path = if is_installer {
         let dir = std::env::temp_dir().join(format!(
-            "riotmobile2fa-update-{}",
+            "{UPDATE_TEMP_DIR_PREFIX}{}",
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir(&dir)?;
@@ -426,10 +427,27 @@ pub fn wait_for_parent_exit_from_args() {
     }
 }
 
-/// Removes leftover `<exe>.*.old` backups and legacy `.update.bat` scripts next to the running binary.
+/// Removes leftover `<exe>.*.old` backups, legacy `.update.bat` scripts next to the
+/// running binary, and stale `riotmobile2fa-update-*` installer temp folders.
 pub fn cleanup_old_binaries() {
     if let Ok(exe) = std::env::current_exe() {
         cleanup_old_binaries_near(&exe);
+    }
+    cleanup_stale_update_dirs_in(&std::env::temp_dir());
+}
+
+fn cleanup_stale_update_dirs_in(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with(UPDATE_TEMP_DIR_PREFIX) && path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -572,6 +590,16 @@ mod tests {
         let missing = dir.path().join("missing.new");
         assert!(swap_executable(&exe, &missing).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"v2-binary");
+
+        // Stale temp installer directories are swept while unrelated folders stay intact.
+        let stale_dir = dir.path().join("riotmobile2fa-update-abc123");
+        let keep_dir = dir.path().join("unrelated-dir");
+        fs::create_dir(&stale_dir).unwrap();
+        fs::write(stale_dir.join("RiotMobile-2FA-RS-setup.exe"), b"setup").unwrap();
+        fs::create_dir(&keep_dir).unwrap();
+        cleanup_stale_update_dirs_in(dir.path());
+        assert!(!stale_dir.exists());
+        assert!(keep_dir.exists());
     }
 
     #[test]
