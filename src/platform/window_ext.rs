@@ -52,8 +52,9 @@ pub fn set_window_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-/// Makes the QR scanner overlay invisible to Win32 screen capture (`BitBlt`) while remaining
-/// fully visible to the user on screen (Windows 10 2004+).
+/// Applies Windows capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) when Streamer mode is
+/// enabled so the main window and push prompts stay hidden from OBS, Discord, and screen
+/// recorders while remaining visible on the user's display (Windows 10 2004+).
 pub fn set_exclude_from_capture(hwnd: HWND, exclude: bool) {
     let flag = if exclude {
         WDA_EXCLUDEFROMCAPTURE

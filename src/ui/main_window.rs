@@ -107,6 +107,7 @@ pub struct MainWindow {
     login: login::LoginState,
     qr_busy: bool,
     file_dialog_busy: bool,
+    push_repair_all_busy: bool,
     active_prompt_suuids: HashSet<String>,
     prompt_done_tx: async_channel::Sender<PromptFinishedEvent>,
     legacy_banner_count: Option<usize>,
@@ -313,6 +314,7 @@ impl MainWindow {
             login: login::LoginState::Idle,
             qr_busy: false,
             file_dialog_busy: false,
+            push_repair_all_busy: false,
             active_prompt_suuids: HashSet::new(),
             prompt_done_tx,
             legacy_banner_count,
@@ -585,7 +587,16 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(super) fn modal_is_busy(&self) -> bool {
+        matches!(&self.modal, Some(ActiveModal::Export(s)) if s.busy)
+            || matches!(&self.modal, Some(ActiveModal::Import(s)) if s.unlocking_backup)
+            || matches!(&self.modal, Some(ActiveModal::QrConfirm(s)) if s.busy)
+    }
+
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        if self.modal_is_busy() {
+            return;
+        }
         if let Some(ActiveModal::Update(state)) = &self.modal {
             state.cancel_flag.store(true, Ordering::Relaxed);
         }
@@ -629,7 +640,7 @@ impl MainWindow {
         self.modal = Some(ActiveModal::Settings {
             autostart_status: autostart_status(),
             checking_update: false,
-            registering_all_push: false,
+            registering_all_push: self.push_repair_all_busy,
         });
         cx.notify();
     }

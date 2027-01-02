@@ -346,6 +346,7 @@ pub struct Riot2faExportSummary {
     pub accounts_path: PathBuf,
     pub exported_fcm: bool,
     pub account_count: usize,
+    pub cleanup_warning: Option<String>,
 }
 
 /// Exports unencrypted JSON files compatible with `Askin242/RiotGames-Mobile-2FA-Bypass`
@@ -452,16 +453,17 @@ pub(crate) fn export_riot2fa_confirmed(
         return Err(error);
     }
     let stage_path = stage.path().to_path_buf();
-    if stage.close().is_err() {
-        anyhow::bail!(
-            "Files exported. Remove the unencrypted originals in {}.",
+    let cleanup_warning = stage.close().err().map(|_| {
+        format!(
+            "Files were exported, but temporary originals could not be removed automatically. Please delete {}.",
             stage_path.display()
-        );
-    }
+        )
+    });
     Ok(Riot2faExportSummary {
         accounts_path: dir.join(JSON_FILES[0]),
         exported_fcm: fcm.is_some(),
         account_count: accounts.len(),
+        cleanup_warning,
     })
 }
 

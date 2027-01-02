@@ -136,6 +136,7 @@ cargo test --locked --lib account_menu_flips_at_bottom -- --ignored
 cargo test --locked --lib reorder_accounts_in_hidden_window -- --ignored
 cargo test --locked --lib enter_key_submits_dialogs_without_reentrant_panic -- --ignored
 cargo test --locked --lib pending_enrollment_recovery_and_failed_cut_preserve_data -- --ignored
+cargo test --locked --lib duplicate_recovery_clears_staging_and_busy_export_blocks_close -- --ignored
 cargo test --locked --lib busy_prompt_ignores_esc_and_close_until_finished -- --ignored
 cargo test --locked --bin RiotMobile-2FA-RS tray_startup_uses_compact_bounds -- --ignored
 ```

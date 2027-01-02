@@ -10,6 +10,7 @@
 //! `a12l-csrf-prod` appear.
 
 use std::collections::HashMap;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,26 +115,45 @@ fn cleanup_stale_login_profiles_in(base_dir: &Path, max_age: Duration) {
     let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !name.starts_with(LOGIN_PROFILE_PREFIX) {
+        if !name
+            .strip_prefix(LOGIN_PROFILE_PREFIX)
+            .is_some_and(is_login_profile_id)
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || is_reparse_point(&meta) {
             continue;
         }
         let is_stale = max_age.is_zero()
-            || entry
-                .metadata()
+            || meta
+                .modified()
                 .ok()
-                .and_then(|m| m.modified().ok())
                 .and_then(|mtime| now.duration_since(mtime).ok())
                 .is_some_and(|age| age >= max_age);
         if is_stale {
             let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    meta.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        != 0
+}
+
+fn is_login_profile_id(value: &str) -> bool {
+    value.len() == 32
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && uuid::Uuid::parse_str(value).is_ok_and(|id| {
+            id.get_version() == Some(uuid::Version::Random)
+                && id.get_variant() == uuid::Variant::RFC4122
+        })
 }
 
 /// Discovers an installed Chromium-based browser on Windows (Chrome -> Edge -> Brave).
@@ -497,14 +517,20 @@ mod tests {
     #[test]
     fn stale_login_profile_cleanup_removes_only_matching_dirs() {
         let root = tempfile::tempdir().unwrap();
-        let stale = root.path().join(format!("{LOGIN_PROFILE_PREFIX}old123"));
+        let stale = root.path().join(format!(
+            "{LOGIN_PROFILE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let non_uuid = root.path().join(format!("{LOGIN_PROFILE_PREFIX}custom"));
         let unrelated = root.path().join("other_folder");
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("Cookies"), b"temp").unwrap();
+        std::fs::create_dir_all(&non_uuid).unwrap();
         std::fs::create_dir_all(&unrelated).unwrap();
 
         cleanup_stale_login_profiles_in(root.path(), Duration::ZERO);
         assert!(!stale.exists());
+        assert!(non_uuid.exists());
         assert!(unrelated.exists());
     }
 }

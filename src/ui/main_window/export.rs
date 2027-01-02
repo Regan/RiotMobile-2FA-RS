@@ -213,12 +213,12 @@ impl MainWindow {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if !matches!(view.modal, Some(ActiveModal::Export(_))) {
-                    return;
-                }
+                let in_export = matches!(view.modal, Some(ActiveModal::Export(_)));
                 match result {
                     Ok(Ok(())) => {
-                        view.modal = None;
+                        if in_export {
+                            view.modal = None;
+                        }
                         let scope = if include_sessions {
                             "seeds + sessions"
                         } else {
@@ -233,15 +233,23 @@ impl MainWindow {
                         if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
                             state.busy = false;
                             state.error = Some(err.to_string());
+                            cx.notify();
+                        } else {
+                            view.warn("Backup Export Failed", err.to_string(), cx);
                         }
-                        cx.notify();
                     }
                     Err(_) => {
                         if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
                             state.busy = false;
                             state.error = Some("Export task failed unexpectedly.".to_string());
+                            cx.notify();
+                        } else {
+                            view.warn(
+                                "Backup Export Failed",
+                                "Export task failed unexpectedly.",
+                                cx,
+                            );
                         }
-                        cx.notify();
                     }
                 }
             });
@@ -259,100 +267,162 @@ impl MainWindow {
         };
 
         self.file_dialog_busy = true;
+        let rt = self.runtime.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut picked = rfd::AsyncFileDialog::new()
                 .set_title("Choose an empty folder for Riot2FA JSON export")
-                .pick_folder().await.map(|h| h.path().to_path_buf());
-            let existing = picked.as_deref()
-                .map(|dir| backup::existing_json_files(dir, include_fcm))
-                .transpose();
+                .pick_folder()
+                .await
+                .map(|h| h.path().to_path_buf());
+            let existing = if let Some(dir) = picked.clone() {
+                match rt
+                    .spawn_blocking(move || backup::existing_json_files(&dir, include_fcm))
+                    .await
+                {
+                    Ok(res) => res.map(Some),
+                    Err(_) => Err(anyhow::anyhow!("Folder check task failed.")),
+                }
+            } else {
+                Ok(None)
+            };
             if let (Some(dir), Ok(Some(files))) = (&picked, &existing)
                 && !files.is_empty()
                 && rfd::AsyncMessageDialog::new()
                     .set_level(rfd::MessageLevel::Warning)
                     .set_title("Replace existing Riot2FA files?")
-                    .set_description(format!("Replace {} in {}? Accounts in those files will not be merged. Choose No to keep them.", files.join(", "), dir.display()))
+                    .set_description(format!(
+                        "Replace {} in {}? Accounts in those files will not be merged. Choose No to keep them.",
+                        files.join(", "),
+                        dir.display()
+                    ))
                     .set_buttons(rfd::MessageButtons::YesNo)
-                    .show().await != rfd::MessageDialogResult::Yes
+                    .show()
+                    .await
+                    != rfd::MessageDialogResult::Yes
             {
                 picked = None;
             }
 
-            let _ = this.update_in(cx, |view, window, cx| {
-                view.file_dialog_busy = false;
-                window.activate_window();
-                let Some(target_dir) = picked else {
-                    return;
-                };
-                let Some(ActiveModal::Export(state)) = view.modal.as_mut() else { return };
-                let confirmed = match existing {
-                    Ok(Some(files)) => files,
-                    Ok(None) => return,
-                    Err(err) => {
-                        state.error = Some(err.to_string());
-                        cx.notify();
-                        return;
-                    }
-                };
-
-                let fcm_bundle = if include_fcm {
-                    match view.storage.load_fcm_credentials() {
-                        Ok((_, Some(creds))) => {
-                            let Ok(pids) = view.storage.load_persistent_ids() else {
-                                state.error = Some("Could not read push history. No files were changed.".into());
-                                cx.notify();
-                                return;
-                            };
-                            Some((creds, pids))
-                        }
-                        Ok((_, None)) | Err(_) => {
-                            state.error = Some("Could not read encrypted push credentials.".into());
+            let prepared = this
+                .update_in(cx, |view, window, cx| {
+                    view.file_dialog_busy = false;
+                    window.activate_window();
+                    let target_dir = picked?;
+                    let Some(ActiveModal::Export(state)) = view.modal.as_mut() else {
+                        return None;
+                    };
+                    let confirmed = match existing {
+                        Ok(Some(files)) => files,
+                        Ok(None) => return None,
+                        Err(err) => {
+                            state.error = Some(err.to_string());
                             cx.notify();
-                            return;
+                            return None;
                         }
-                    }
-                } else {
-                    None
-                };
+                    };
 
-                let fcm_ref = fcm_bundle
-                    .as_ref()
-                    .map(|(creds, pids)| (creds, pids.as_slice()));
-                match backup::export_riot2fa_confirmed(&target_dir, &view.accounts, fcm_ref, &confirmed) {
-                    Ok(summary) => {
-                        let mut lines = vec![format!(
-                            "Exported {} account(s) to {}",
-                            summary.account_count,
-                            summary.accounts_path.display()
-                        )];
-                        if summary.exported_fcm {
-                            lines.push(
-                                "Also exported fcm_credentials.json and fcm_persistent_ids.json. Quit RiotMobile-2FA-RS before launching Riot2FA so both apps do not share one push connection."
-                                    .into(),
-                            );
+                    let fcm_bundle = if include_fcm {
+                        match view.storage.load_fcm_credentials() {
+                            Ok((_, Some(creds))) => {
+                                let Ok(pids) = view.storage.load_persistent_ids() else {
+                                    state.error = Some(
+                                        "Could not read push history. No files were changed."
+                                            .into(),
+                                    );
+                                    cx.notify();
+                                    return None;
+                                };
+                                Some((creds, pids))
+                            }
+                            Ok((_, None)) | Err(_) => {
+                                state.error =
+                                    Some("Could not read encrypted push credentials.".into());
+                                cx.notify();
+                                return None;
+                            }
                         }
-                        if is_legacy_python_app_running() {
-                            lines.push(
-                                "Riot2FA appears to be running right now — restart it after closing this app to reload the exported files."
-                                    .into(),
-                            );
-                        }
+                    } else {
+                        None
+                    };
+
+                    state.busy = true;
+                    state.error = None;
+                    cx.notify();
+                    Some((target_dir, view.accounts.to_vec(), fcm_bundle, confirmed))
+                })
+                .ok()
+                .flatten();
+
+            let Some((target_dir, accounts, fcm_bundle, confirmed)) = prepared else {
+                return;
+            };
+
+            let export_res = rt
+                .spawn_blocking(move || {
+                    let fcm_ref = fcm_bundle
+                        .as_ref()
+                        .map(|(creds, pids)| (creds, pids.as_slice()));
+                    let summary =
+                        backup::export_riot2fa_confirmed(&target_dir, &accounts, fcm_ref, &confirmed)?;
+                    let legacy_running = is_legacy_python_app_running();
+                    Ok::<_, anyhow::Error>((summary, legacy_running))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| match export_res {
+                Ok(Ok((summary, legacy_running))) => {
+                    let mut lines = vec![format!(
+                        "Exported {} account(s) to {}",
+                        summary.account_count,
+                        summary.accounts_path.display()
+                    )];
+                    let has_cleanup_warning = summary.cleanup_warning.is_some();
+                    if let Some(warn) = summary.cleanup_warning {
+                        lines.push(warn);
+                    }
+                    if summary.exported_fcm {
                         lines.push(
-                            "Remember to delete unencrypted JSON exports once you finish moving your accounts."
+                            "Also exported fcm_credentials.json and fcm_persistent_ids.json. Quit RiotMobile-2FA-RS before launching Riot2FA so both apps do not share one push connection."
                                 .into(),
                         );
-                        view.modal = Some(ActiveModal::Notice {
-                            title: "Riot2FA JSON Exported".into(),
-                            message: lines.join("\n\n"),
-                            is_warning: summary.exported_fcm || is_legacy_python_app_running(),
-                        });
-                        cx.notify();
                     }
-                    Err(err) => {
-                        if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
-                            state.error = Some(format!("Export failed: {err}"));
-                        }
+                    if legacy_running {
+                        lines.push(
+                            "Riot2FA appears to be running right now — restart it after closing this app to reload the exported files."
+                                .into(),
+                        );
+                    }
+                    lines.push(
+                        "Remember to delete unencrypted JSON exports once you finish moving your accounts."
+                            .into(),
+                    );
+                    view.modal = Some(ActiveModal::Notice {
+                        title: "Riot2FA JSON Exported".into(),
+                        message: lines.join("\n\n"),
+                        is_warning: summary.exported_fcm || legacy_running || has_cleanup_warning,
+                    });
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
+                        state.busy = false;
+                        state.error = Some(format!("Export failed: {err}"));
                         cx.notify();
+                    } else {
+                        view.warn("Riot2FA Export Failed", err.to_string(), cx);
+                    }
+                }
+                Err(_) => {
+                    if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
+                        state.busy = false;
+                        state.error = Some("Export task failed unexpectedly.".into());
+                        cx.notify();
+                    } else {
+                        view.warn(
+                            "Riot2FA Export Failed",
+                            "Export task failed unexpectedly.",
+                            cx,
+                        );
                     }
                 }
             });
@@ -458,6 +528,7 @@ impl MainWindow {
         self.login.busy()
             || self.qr_busy
             || self.file_dialog_busy
+            || self.modal_is_busy()
             || !self.window_visible.load(Ordering::Relaxed)
     }
 }

@@ -36,14 +36,15 @@ impl MainWindow {
             );
             return;
         }
+        if self.push_repair_all_busy {
+            return;
+        }
+        self.push_repair_all_busy = true;
         if let Some(ActiveModal::Settings {
             registering_all_push,
             ..
         }) = self.modal.as_mut()
         {
-            if *registering_all_push {
-                return;
-            }
             *registering_all_push = true;
             cx.notify();
         }
@@ -94,6 +95,9 @@ impl MainWindow {
         let mut work = Vec::with_capacity(keys.len());
         for key in keys {
             let Some(s) = self.edit_accounts(cx, |a| a.snapshot(key)) else {
+                if matches!(mode, Mode::All) {
+                    self.push_repair_all_busy = false;
+                }
                 return;
             };
             work.push(s);
@@ -116,6 +120,16 @@ impl MainWindow {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await.unwrap_or(Err(PushError::Task));
             let _ = this.update(cx, |view, cx| {
+                if matches!(mode, Mode::All) {
+                    view.push_repair_all_busy = false;
+                    if let Some(ActiveModal::Settings {
+                        registering_all_push,
+                        ..
+                    }) = view.modal.as_mut()
+                    {
+                        *registering_all_push = false;
+                    }
+                }
                 let push::Summary {
                     registered,
                     failures,
@@ -131,6 +145,9 @@ impl MainWindow {
                         failures: vec![err.to_string()],
                     },
                 };
+                // Never destroy an unrelated active dialog (e.g. Export, Import, Rename, Update).
+                let can_show_modal =
+                    view.modal.is_none() || matches!(view.modal, Some(ActiveModal::Settings { .. }));
                 match mode {
                     Mode::Import if failures.is_empty() => {}
                     Mode::AutoRepair if failures.is_empty() => {
@@ -138,35 +155,74 @@ impl MainWindow {
                             view.show_toast("Push device re-registered", cx);
                         }
                     }
-                    Mode::AutoRepair => view.warn(
-                        "Push Device Updated",
-                        format!(
-                            "This PC's push registration changed. Re-registered {registered} account(s), but some need attention:\n{}",
-                            failures.join("\n")
-                        ),
-                        cx,
-                    ),
+                    Mode::AutoRepair => {
+                        if can_show_modal {
+                            view.warn(
+                                "Push Device Updated",
+                                format!(
+                                    "This PC's push registration changed. Re-registered {registered} account(s), but some need attention:\n{}",
+                                    failures.join("\n")
+                                ),
+                                cx,
+                            );
+                        } else {
+                            view.show_toast(
+                                format!(
+                                    "Push device updated ({registered} ok, {} failed)",
+                                    failures.len()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
                     Mode::Single if failures.is_empty() => {
                         view.show_toast("Push registration succeeded", cx)
                     }
-                    Mode::Import => view.warn(
-                        "Accounts Imported",
-                        format!(
-                            "Some push registrations need attention.\n{}",
-                            failures.join("\n")
-                        ),
-                        cx,
-                    ),
+                    Mode::Import => {
+                        if can_show_modal {
+                            view.warn(
+                                "Accounts Imported",
+                                format!(
+                                    "Some push registrations need attention.\n{}",
+                                    failures.join("\n")
+                                ),
+                                cx,
+                            );
+                        } else {
+                            view.show_toast(
+                                format!(
+                                    "Imported push setup: {} account(s) need attention",
+                                    failures.len()
+                                ),
+                                cx,
+                            );
+                        }
+                    }
                     _ => {
-                        view.modal = Some(ActiveModal::Notice {
-                            title: "Push Repair Summary".into(),
-                            message: format!(
-                                "Push registered for {registered} account(s).\n{}",
-                                failures.join("\n")
-                            ),
-                            is_warning: !failures.is_empty(),
-                        });
-                        cx.notify();
+                        if can_show_modal {
+                            view.modal = Some(ActiveModal::Notice {
+                                title: "Push Repair Summary".into(),
+                                message: format!(
+                                    "Push registered for {registered} account(s).\n{}",
+                                    failures.join("\n")
+                                ),
+                                is_warning: !failures.is_empty(),
+                            });
+                            cx.notify();
+                        } else if failures.is_empty() {
+                            view.show_toast(
+                                format!("Push registered for {registered} account(s)"),
+                                cx,
+                            );
+                        } else {
+                            view.show_toast(
+                                format!(
+                                    "Push repair: {registered} registered, {} failed",
+                                    failures.len()
+                                ),
+                                cx,
+                            );
+                        }
                     }
                 }
             });

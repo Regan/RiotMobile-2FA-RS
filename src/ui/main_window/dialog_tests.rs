@@ -332,3 +332,76 @@ fn pending_enrollment_recovery_and_failed_cut_preserve_data() {
     assert_eq!(saved[0].name, "Recovered#NA1");
     assert_eq!(saved[0].seed, "JBSWY3DPEHPK3PXP");
 }
+
+#[test]
+#[ignore = "requires a Windows desktop with a graphics device"]
+fn duplicate_recovery_clears_staging_and_busy_export_blocks_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = AppStorage::from_dir(dir.path().into());
+    let mut vault = storage.open_vault().unwrap();
+    // Existing manual TOTP-only card without a PUUID sharing the same seed.
+    vault
+        .replace(vec![Account::new("Manual#NA1", "JBSWY3DPEHPK3PXP")])
+        .unwrap();
+
+    let mut pending = Account::new("Manual#NA1", "JBSWY3DPEHPK3PXP");
+    pending.puuid = Some("puuid-same-seed".into());
+    storage.stage_enrollment(&pending).unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (tx, fcm_rx) = async_channel::unbounded();
+    let deps = WindowDependencies {
+        accounts: vault,
+        api: RiotApiClient::new().unwrap(),
+        runtime: runtime.handle().clone(),
+        fcm: FcmServiceHandle::start(runtime.handle(), storage.clone(), tx),
+        storage: storage.clone(),
+        fcm_rx,
+        cmd_rx: async_channel::unbounded().1,
+        window_visible: Arc::new(AtomicBool::new(true)),
+    };
+
+    gpui_platform::application().run(move |cx| {
+        let open = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |w, cx| cx.new(|cx| MainWindow::new(deps, w, cx)),
+        );
+        cx.spawn(async move |cx| {
+            let handle = open.await.unwrap();
+            cx.update_window(handle.into(), |root, w, cx| {
+                let view = root.downcast::<MainWindow>().unwrap();
+                // Matching seed clears stale pending-enrollment.dat instead of looping in Retry.
+                assert!(matches!(view.read(cx).login, LoginState::Idle));
+
+                // Busy Export modal blocks close_modal() and keeps flyout open on focus loss.
+                view.update(cx, |this, cx| {
+                    this.open_export_modal(w, cx);
+                    if let Some(ActiveModal::Export(st)) = this.modal.as_mut() {
+                        st.busy = true;
+                    }
+                    assert!(this.should_keep_open_on_focus_loss());
+                    this.close_modal(cx);
+                    assert!(matches!(this.modal, Some(ActiveModal::Export(_))));
+
+                    if let Some(ActiveModal::Export(st)) = this.modal.as_mut() {
+                        st.busy = false;
+                    }
+                    this.close_modal(cx);
+                    assert!(this.modal.is_none());
+                });
+                w.remove_window();
+            })
+            .unwrap();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    assert!(storage.pending_enrollment().unwrap().is_none());
+}

@@ -449,7 +449,7 @@ pub(super) fn render_import_modal(
                                 .justify_end()
                                 .gap(px(6.0))
                                 .child(secondary_btn("imp-cancel", "Cancel", cx.listener(|this, _, _, cx| this.close_modal(cx))))
-                                .when(!awaiting_backup_unlock, |el| {
+                                .when(!awaiting_backup_unlock && !state.plan_rows.is_empty(), |el| {
                                     el.child(primary_btn(
                                         "imp-apply",
                                         "Apply & Encrypt",

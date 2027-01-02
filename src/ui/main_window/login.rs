@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{Context, Window};
 
 use super::{Account, AccountKey, ActiveModal, MainWindow};
-use crate::services::accounts::Snapshot;
+use crate::services::accounts::{EditError, Snapshot};
 use crate::services::login::{LoginError, LoginResult, finish_login, prepare_login};
 
 #[derive(Default)]
@@ -68,8 +68,11 @@ impl MainWindow {
     pub(super) fn recover_login(&mut self, cx: &mut Context<Self>) {
         match self.storage.pending_enrollment() {
             Ok(Some(account)) => {
-                if self.accounts.iter().any(|a| a.riot_id_key() == account.riot_id_key()
-                    && a.normalized_seed() == account.normalized_seed()) {
+                if self.accounts.iter().any(|a| {
+                    a.normalized_seed() == account.normalized_seed()
+                        || (a.riot_id_key().is_some()
+                            && a.riot_id_key() == account.riot_id_key())
+                }) {
                     if self.storage.clear_pending_enrollment().is_err() {
                         self.warn("Recovery file unavailable", "Saved account found. Check file permissions before adding another account.", cx);
                     }
@@ -113,6 +116,10 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.login.busy() {
+            self.show_toast("Finish the current sign-in first.", cx);
+            return;
+        }
         let Some(target) = self.edit_accounts(cx, |book| book.snapshot(key)) else {
             return;
         };
@@ -216,22 +223,36 @@ impl MainWindow {
             };
             saved
         } else {
-            if self
-                .edit_accounts(cx, |book| book.add(account.clone()))
-                .is_none()
-            {
-                let staged = staged || self.storage.stage_enrollment(&account).is_ok();
-                self.login = LoginState::Retry {
-                    account: Box::new(account),
-                    staged,
-                };
-                let hint = if staged {
-                    "An encrypted recovery copy is saved."
-                } else {
-                    "Keep this app open. The new seed is only in memory."
-                };
-                self.warn("Enrollment needs saving", format!("Riot issued a seed but the vault could not save it. {hint} Check disk space and permissions, then click Retry save."), cx);
-                return;
+            match self.try_edit_accounts(cx, |book| book.add(account.clone())) {
+                Ok(()) => {}
+                Err(EditError::Duplicate) => {
+                    if staged && self.storage.clear_pending_enrollment().is_err() {
+                        tracing::warn!("Could not remove duplicate pending enrollment file");
+                    }
+                    self.login = LoginState::Idle;
+                    self.warn("Already saved", EditError::Duplicate.to_string(), cx);
+                    return;
+                }
+                Err(_) => {
+                    let staged = staged || self.storage.stage_enrollment(&account).is_ok();
+                    self.login = LoginState::Retry {
+                        account: Box::new(account),
+                        staged,
+                    };
+                    let hint = if staged {
+                        "An encrypted recovery copy is saved."
+                    } else {
+                        "Keep this app open. The new seed is only in memory."
+                    };
+                    self.warn(
+                        "Enrollment needs saving",
+                        format!(
+                            "Riot issued a seed but the vault could not save it. {hint} Check disk space and permissions, then click Retry save."
+                        ),
+                        cx,
+                    );
+                    return;
+                }
             }
             if staged && self.storage.clear_pending_enrollment().is_err() {
                 tracing::warn!("Could not remove completed enrollment file");
