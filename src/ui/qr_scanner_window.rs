@@ -10,8 +10,7 @@ use gpui::{
 
 use crate::platform::screen_capture::{capture_region_luma, decode_qr_from_luma};
 use crate::platform::window_ext::{
-    client_rect_in_screen_pixels, hwnd_from_gpui_window, set_exclude_from_capture,
-    set_window_topmost,
+    client_rect_in_screen_pixels, hwnd_from_gpui_window, set_window_topmost,
 };
 use crate::ui::theme;
 use crate::ui::tooltip::tooltip;
@@ -49,7 +48,6 @@ impl QrScannerWindow {
             let hwnd = hwnd_from_gpui_window(window);
             if let Some(h) = hwnd {
                 set_window_topmost(h, true);
-                set_exclude_from_capture(h, true);
             }
             cx.new(|cx| Self::new(hwnd, runtime, result_tx, window, cx))
         })

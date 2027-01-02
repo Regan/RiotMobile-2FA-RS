@@ -82,7 +82,7 @@ Imports compare normalized seeds and Riot account IDs. Repeated seeds are skippe
 
 ### Updates
 
-The app checks GitHub Releases at startup. You can also select **Settings → Check updates**. Choose **Update now** to start the download. Closing the update dialog before launch cancels it.
+The app checks GitHub Releases at startup. You can also select **Settings → Check for updates**. Choose **Update now** to start the download. Closing the update dialog before launch cancels it.
 
 The updater verifies every downloaded release against its published `.sha256` checksum over HTTPS on GitHub before installing. If the checksum is missing, unreadable, or does not match, the update is aborted.
 

@@ -80,7 +80,7 @@ The [FCM supervisor](../src/net/fcm/mod.rs) sends status and push events to GPUI
 ### Clipboard, screen capture, and clock-skew hygiene
 
 - [`clipboard`](../src/platform/clipboard.rs) copies codes, seeds, and share codes using Windows privacy formats (`CanIncludeInClipboardHistory = 0`, `CanUploadClipboardContent = 0`, `ExcludeClipboardContentFromMonitorProcessing`) and optionally clears the clipboard after 30 seconds only if its Unicode text still matches the copied secret's SHA-256 hash.
-- [`window_ext::set_exclude_from_capture`](../src/platform/window_ext.rs) applies `WDA_EXCLUDEFROMCAPTURE` to the QR scanner overlay and, when Streamer mode is enabled, to both the main window and push prompts.
+- [`window_ext::set_exclude_from_capture`](../src/platform/window_ext.rs) applies `WDA_EXCLUDEFROMCAPTURE` only when Streamer mode is explicitly enabled (the QR scanner uses an ultra-light transparent viewport instead so it does not trigger NVIDIA ShadowPlay DRM pauses).
 - [`auth_totp`](../src/core/auth_totp.rs) compares live uncached server timestamps (Google GCM checkin / MCS login timestamps and uncached Riot API `Date` headers) against local time and flags clock skew of 15 seconds or more.
 - [`Account`](../src/core/models.rs) and FCM credential structs zeroize sensitive fields on drop.
 

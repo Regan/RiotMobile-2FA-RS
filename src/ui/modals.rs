@@ -1229,13 +1229,18 @@ fn render_settings_modal(
                                             .text_color(theme::warn())
                                             .child("Startup points to a moved executable."),
                                     )
-                                    .child(secondary_btn(
-                                        "set-fix-autostart",
-                                        "Fix path",
-                                        cx.listener(|this, _, _, cx| {
-                                            this.fix_autostart_path(cx);
-                                        }),
-                                    )),
+                                    .child(
+                                        secondary_btn(
+                                            "set-fix-autostart",
+                                            "Fix path",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.fix_autostart_path(cx);
+                                            }),
+                                        )
+                                        .tooltip(tooltip(
+                                            "Update the Windows startup entry to this executable’s current location",
+                                        )),
+                                    ),
                             )
                         })
                         .child(checkbox_row(
@@ -1251,7 +1256,7 @@ fn render_settings_modal(
                             "set-hide-capture",
                             settings.hide_from_capture,
                             "Hide window from screen capture",
-                            "Streamer mode: hides the main window and push prompts from OBS/Discord.",
+                            "Streamer mode: hides window and push prompts from OBS/Discord (may pause NVIDIA ShadowPlay).",
                             Box::new(cx.listener(|this, _, window, cx| {
                                 this.toggle_hide_from_capture(window, cx);
                             })),
@@ -1295,31 +1300,30 @@ fn render_settings_modal(
                                         .items_center()
                                         .gap(px(6.0))
                                         .pt(px(2.0))
-                                        .child(secondary_btn(
-                                            "set-export",
-                                            "Export…",
-                                            cx.listener(|this, _, window, cx| {
-                                                this.open_export_modal(window, cx);
-                                            }),
-                                        ))
-                                        .child(secondary_btn(
-                                            "set-open-vault",
-                                            "Open folder",
-                                            cx.listener(|this, _, _, _| {
-                                                this.open_vault_folder();
-                                            }),
-                                        ))
-                                        .child(secondary_btn(
-                                            "set-check-upd",
-                                            if checking_update {
-                                                "Checking…"
-                                            } else {
-                                                "Updates"
-                                            },
-                                            cx.listener(|this, _, window, cx| {
-                                                this.manual_check_for_update(window, cx);
-                                            }),
-                                        )),
+                                        .child(
+                                            secondary_btn(
+                                                "set-export",
+                                                "Export…",
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.open_export_modal(window, cx);
+                                                }),
+                                            )
+                                            .tooltip(tooltip(
+                                                "Save an encrypted .r2fabak backup or export Riot2FA JSON",
+                                            )),
+                                        )
+                                        .child(
+                                            secondary_btn(
+                                                "set-open-vault",
+                                                "Open folder",
+                                                cx.listener(|this, _, _, _| {
+                                                    this.open_vault_folder();
+                                                }),
+                                            )
+                                            .tooltip(tooltip(
+                                                "Open the encrypted vault folder in File Explorer",
+                                            )),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1352,21 +1356,31 @@ fn render_settings_modal(
                                         .items_center()
                                         .gap(px(6.0))
                                         .pt(px(2.0))
-                                        .child(secondary_btn(
-                                            "set-browser-pick",
-                                            "Browse…",
-                                            cx.listener(|this, _, window, cx| {
-                                                this.browse_custom_browser(window, cx);
-                                            }),
-                                        ))
-                                        .when(has_custom_browser, |el| {
-                                            el.child(secondary_btn(
-                                                "set-browser-reset",
-                                                "Reset",
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.clear_custom_browser(cx);
+                                        .child(
+                                            secondary_btn(
+                                                "set-browser-pick",
+                                                "Browse…",
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.browse_custom_browser(window, cx);
                                                 }),
-                                            ))
+                                            )
+                                            .tooltip(tooltip(
+                                                "Pick a Chromium browser executable (Chrome, Edge, Brave, Vivaldi…)",
+                                            )),
+                                        )
+                                        .when(has_custom_browser, |el| {
+                                            el.child(
+                                                secondary_btn(
+                                                    "set-browser-reset",
+                                                    "Reset",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.clear_custom_browser(cx);
+                                                    }),
+                                                )
+                                                .tooltip(tooltip(
+                                                    "Switch back to automatic browser detection",
+                                                )),
+                                            )
                                         }),
                                 ),
                         )
@@ -1398,28 +1412,86 @@ fn render_settings_modal(
                                         .items_center()
                                         .gap(px(6.0))
                                         .pt(px(2.0))
-                                        .child(secondary_btn(
-                                            "set-rereg-all",
-                                            if registering_all_push {
-                                                "Working…"
-                                            } else {
-                                                "Re-register all"
-                                            },
-                                            cx.listener(|this, _, window, cx| {
-                                                this.reregister_push_all_accounts(window, cx);
-                                            }),
-                                        ))
-                                        .child(secondary_btn(
-                                            "set-activity",
-                                            if activity_count > 0 {
-                                                "Recent activity…"
-                                            } else {
-                                                "Activity"
-                                            },
-                                            cx.listener(|this, _, _, cx| {
-                                                this.open_activity_modal(cx);
-                                            }),
+                                        .child(
+                                            secondary_btn(
+                                                "set-rereg-all",
+                                                if registering_all_push {
+                                                    "Working…"
+                                                } else {
+                                                    "Re-register all"
+                                                },
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.reregister_push_all_accounts(window, cx);
+                                                }),
+                                            )
+                                            .tooltip(tooltip(
+                                                "Register this PC for push approvals on every account with a saved Riot session",
+                                            )),
+                                        )
+                                        .child(
+                                            secondary_btn(
+                                                "set-activity",
+                                                if activity_count > 0 {
+                                                    "Recent activity…"
+                                                } else {
+                                                    "Activity"
+                                                },
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.open_activity_modal(cx);
+                                                }),
+                                            )
+                                            .tooltip(tooltip(
+                                                "Review push login requests handled during this session",
+                                            )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(theme::card_bg())
+                                .border_1()
+                                .border_color(theme::border())
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme::muted())
+                                        .child("SOFTWARE UPDATES"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme::muted())
+                                        .child(format!(
+                                            "Installed: v{VERSION} · Checks GitHub Releases automatically on startup."
                                         )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            secondary_btn(
+                                                "set-check-upd",
+                                                if checking_update {
+                                                    "Checking…"
+                                                } else {
+                                                    "Check for updates"
+                                                },
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.manual_check_for_update(window, cx);
+                                                }),
+                                            )
+                                            .tooltip(tooltip(
+                                                "Check GitHub Releases for a newer version of RiotMobile-2FA-RS",
+                                            )),
+                                        ),
                                 ),
                         ),
                 )
@@ -1443,11 +1515,14 @@ fn render_settings_modal(
                         .text_color(theme::muted())
                         .child(format!("RiotMobile-2FA-RS v{VERSION}")),
                 )
-                .child(primary_btn(
-                    "set-done",
-                    "Done",
-                    cx.listener(|this, _, _, cx| this.close_modal(cx)),
-                )),
+                .child(
+                    primary_btn(
+                        "set-done",
+                        "Done",
+                        cx.listener(|this, _, _, cx| this.close_modal(cx)),
+                    )
+                    .tooltip(tooltip("Close Settings")),
+                ),
         )
 }
 
@@ -1567,7 +1642,7 @@ pub fn primary_btn(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     button(id, label, on_click)
         .px(px(14.0))
         .bg(theme::btn_primary_bg())
@@ -1581,7 +1656,7 @@ pub fn secondary_btn(
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> gpui::Stateful<gpui::Div> {
     button(id, label, on_click)
         .px(px(12.0))
         .bg(theme::btn_bg())

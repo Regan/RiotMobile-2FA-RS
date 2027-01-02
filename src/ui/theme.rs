@@ -95,7 +95,9 @@ pub fn backdrop() -> Rgba {
     rgba(0x05060acc)
 }
 pub fn scanner_tint() -> Rgba {
-    rgba(0x0c10181f)
+    // Keep the viewport tint ultra-light (~5% alpha) so BitBlt sees crisp QR contrast
+    // without calling WDA_EXCLUDEFROMCAPTURE (which pauses NVIDIA ShadowPlay).
+    rgba(0x0c10180d)
 }
 pub fn accent_hsla() -> Hsla {
     accent().into()
