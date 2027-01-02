@@ -4791,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "riot-mobile-2fa-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "anyhow",

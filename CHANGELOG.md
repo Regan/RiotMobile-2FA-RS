@@ -1,5 +1,20 @@
 # Changelog
 
+## [v0.4.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.4.0) — 2027-01-02
+
+### Changed
+
+- **Native Windows self-updater**: Replaced the `.bat` / `cmd.exe` self-update script with Windows' native running-executable rename swap (`current.exe → *.old`) with automatic rollback, `--wait-pid` single-instance handoff, and automatic cleanup of leftover `.old` / `.update.bat` files at startup.
+- **Strict update verification**: Update downloads now require a published `.sha256` checksum and enforce HTTPS GitHub release hosts (blocking non-HTTPS redirects).
+- **Cancelable browser sign-in**: Clicking **Cancel login** (or quitting the app) cancels an in-progress Riot browser login immediately and terminates the browser process tree via a Windows Job Object.
+
+### Fixed
+
+- **Push device resilience**: Transient network or 5xx errors during Google GCM check-in no longer replace stored push credentials. When a fresh device token is legitimately registered, SSO-capable accounts now auto-re-register push automatically.
+- **Rotated session expiry**: Refreshing tokens now parses `Max-Age` / `Expires` from Riot's rotated `ssid` cookies (and clears stale past expiry dates on accepted sessions), plus adds a 60-second leeway to cached JWT checks.
+- **Browser temp profile cleanup**: Added retry cleanup on exit plus a startup sweep for orphaned temporary `riotmobile2fa_login_*` profiles in `%TEMP%`.
+- **Enrollment & error-dump hygiene**: Brand-new enrollments now properly warn if MFA verification could not run due to a token error; copyable HTTP error dumps redact `set-cookie`, `cookie`, `authorization`, and `csrf-token` headers; QR session lookups URL-encode query parameters; Nominatim requests include the app version and repo URL; and duplicate-PUUID push matching prefers active SSO cards.
+
 ## [v0.3.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.3.0) — 2027-01-02
 
 ### Added
