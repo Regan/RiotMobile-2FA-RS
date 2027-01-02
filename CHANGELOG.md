@@ -1,5 +1,29 @@
 # Changelog
 
+## [v0.3.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.3.0) — 2027-01-02
+
+### Added
+
+- **Encrypted vault backups (`.r2fabak`)**: Export all accounts from **Settings → Export…** using a passphrase (Argon2id + AES-256-GCM), with an option to include saved Riot sessions or export seeds only. Restore from **Import → From File → Browse…** using the existing duplicate and conflict preview.
+- **Riot2FA JSON export**: Export unencrypted `accounts.json` (and optional push device credentials) from **Settings → Export…** for switching back to Riot2FA in bulk.
+- **Account rename**: Rename any card from **⋮ → Rename**.
+- **Clipboard hygiene & auto-clear**: Copied 6-digit codes, seeds, and share codes are excluded from Windows Clipboard History (`Win+V`) and Cloud Clipboard, and automatically cleared after 30 seconds if unchanged (toggleable in **Settings**).
+- **Streamer mode**: Turn on **Settings → Hide window from screen capture** to hide the main window and push prompts from OBS, Discord, and screen recorders.
+- **Settings & privacy controls**: Settings is now scrollable and adds a **Sign-in Browser** picker, a toggle for OpenStreetMap city lookups, a **Recent Push Activity** log, and one-click **Fix path** repair when Windows auto-start points to a moved executable.
+- **Push prompt countdown & clock-skew check**: Push prompts display a live 180-second expiry countdown and disable response buttons once expired. The main window warns if Windows time drifts 15 seconds or more from live Google/Riot server timestamps.
+- **Keyboard shortcuts & text editing**: Press `Ctrl+F` to search, `Enter` in search to copy the top match, and `Esc` to close dialogs, clear search, dismiss push prompts, or hide to the tray. Text inputs now support click-and-drag highlighting, double-click select-all, and `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) undo/redo.
+
+### Changed
+
+- **Share Account** now includes a toggle to export seed-only `RIOT2FA1-` codes without live Riot session cookies, and incoming share codes enforce a 64 KiB decompression cap.
+- **Settings → Re-register all** now targets only SSO-capable accounts instead of failing on TOTP-only cards.
+- Account and FCM credential structs now zeroize sensitive fields on drop.
+
+### Fixed
+
+- Switched all native Windows file and folder pickers to non-blocking `AsyncFileDialog` so opening save/browse dialogs never re-enters GPUI or closes the app.
+- Blocked hover states and tooltips from leaking through behind open modal popups.
+
 ## [v0.2.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.2.0) — 2027-01-02
 
 ### Changed
