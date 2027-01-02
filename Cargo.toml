@@ -45,7 +45,7 @@ sha2 = "0.10"
 hkdf = "0.12"
 p256 = { version = "0.13", features = ["ecdh", "pkcs8", "std"] }
 aes-gcm = "0.10"
-argon2 = "0.5"
+argon2 = "0.6"
 data-encoding = "2.9"
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
