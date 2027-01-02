@@ -1,5 +1,17 @@
 # Changelog
 
+## [v1.0.0-rc.2](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0-rc.2) — 2027-01-02 *(Pre-release)*
+
+### Changed
+
+- **Full dependency refresh**: Upgraded the Rust dependency stack to the latest stable releases (`reqwest 0.13` with native Windows certificate verification via `rustls-platform-verifier` + `ring`, `tokio-tungstenite 0.30`, `windows 0.101`, `rfd 0.18`, `base64 0.23`, `flate2 1.2`, `rand 0.10`, and the RustCrypto 2026 suite: `hmac 0.13`, `sha2 0.11`, `hkdf 0.13`, `p256 0.14`, `aes-gcm 0.11`, `argon2 0.6`).
+- **CI/Release workflows & documentation**: Upgraded GitHub Actions to Node 24-native versions, refreshed `README.md`, `docs/user-guide.md`, `docs/architecture.md`, and all documentation screenshots, and grouped weekly Dependabot updates.
+
+### Fixed
+
+- **Installer portable handoff**: Running the installer for the first time while a portable `v1.0.0-rc.1+` copy is active in the tray now cleanly shuts down the portable copy (`--quit`) right after extraction before launching the newly installed copy.
+- **Updater temp cleanup**: Startup cleanup now removes leftover `%TEMP%\riotmobile2fa-update-*` installer directories from previous in-app upgrades.
+
 ## [v1.0.0-rc.1](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0-rc.1) — 2027-01-02 *(Pre-release)*
 
 ### Added
