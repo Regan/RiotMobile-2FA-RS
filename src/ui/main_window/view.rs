@@ -523,12 +523,17 @@ impl Render for MainWindow {
                             ),
                     ),
             )
-            // Floating Toast Overlay
+            // In-Window Modal Backdrop & Content
+            .when_some(self.modal.as_ref(), |el, modal| {
+                el.child(render_modal_overlay(modal, self, cx))
+            })
+            // Floating Toast Overlay (rendered above modals so Settings/dialog toasts stay visible)
             .when_some(self.toast_text.clone(), |el, txt| {
+                let bottom_offset = if self.modal.is_some() { 82.0 } else { 52.0 };
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(52.0))
+                        .bottom(px(bottom_offset))
                         .left_0()
                         .right_0()
                         .flex()
@@ -538,6 +543,7 @@ impl Render for MainWindow {
                                 .px(px(14.0))
                                 .py(px(6.0))
                                 .rounded(px(8.0))
+                                .shadow_lg()
                                 .bg(theme::toast_bg())
                                 .border_1()
                                 .border_color(theme::toast_border())
@@ -547,10 +553,6 @@ impl Render for MainWindow {
                                 .child(txt),
                         ),
                 )
-            })
-            // In-Window Modal Backdrop & Content
-            .when_some(self.modal.as_ref(), |el, modal| {
-                el.child(render_modal_overlay(modal, self, cx))
             })
     }
 }

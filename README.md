@@ -3,7 +3,8 @@
   <h1>RiotMobile-2FA-RS</h1>
   <p>Copy Riot 2FA codes, approve push requests, and scan sign-in QR codes from the Windows system tray.</p>
   <p>
-    <strong><a href="https://github.com/Regan/RiotMobile-2FA-RS/releases/latest">Download for Windows x64</a></strong> ·
+    <strong><a href="https://github.com/Regan/RiotMobile-2FA-RS/releases/latest/download/RiotMobile-2FA-RS-setup.exe">Download Installer (x64)</a></strong> ·
+    <a href="https://github.com/Regan/RiotMobile-2FA-RS/releases/latest/download/RiotMobile-2FA-RS-portable.exe">Portable (.exe)</a> ·
     <a href="docs/user-guide.md#verify-the-download">Verify download</a> ·
     <a href="https://github.com/Regan/RiotMobile-2FA-RS/releases">All releases</a>
   </p>
