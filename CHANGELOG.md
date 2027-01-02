@@ -1,5 +1,26 @@
 # Changelog
 
+## [v1.0.1](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.1) — 2027-01-02
+
+Focused stability, data-safety, and privacy hotfix for `v1.0.0`.
+
+### Fixed
+
+- **Enter-key dialog crash**: Deferred `TextInput` submit callbacks via `window.defer` in **Rename**, both **Encrypted Backup** passphrase fields, and **Import** backup unlock so pressing `Enter` never re-enters an active GPUI entity update.
+- **Safe Riot2FA JSON export**: The folder picker no longer defaults into an existing Riot2FA directory, checks all destination files (`accounts.json`, `fcm_credentials.json`, `fcm_persistent_ids.json`) and prompts before overwriting, and stages/rolls back atomically if any write fails.
+- **Import seed validation**: Incoming seeds are now validated as decodable Base32 before conflict resolution and again before committing, preventing a malformed import from replacing a working 2FA seed.
+- **Encrypted backup size consistency**: Enforced the 10 MiB `.r2fabak` limit on export before replacing any existing file so the app never writes a backup it refuses to restore.
+- **New account enrollment recovery & cancellation**: Split browser enrollment into `prepare_login` → `commit` → `finish_login`, persisting newly issued seeds immediately to DPAPI-encrypted `pending-enrollment.dat` before verification/push setup, blocking quit/updates while an unstaged seed is saving, honoring cancellation up to commit, and offering **Retry save** if a vault write fails or the app restarts mid-enrollment.
+- **Clipboard privacy & keyboard shortcuts**: Corrected the Windows cloud-clipboard format name to `CanUploadToCloudClipboard`, required all three Windows privacy markers to succeed before publishing clipboard text (no silent plain-text fallback), and routed `Ctrl+C` / `Ctrl+X` in sensitive inputs through the protected clipboard path (preserving selected text if private copy fails).
+- **Push prompt dismissal while busy**: Blocked `Esc`, the close button, and native `Alt+F4` close while an Allow/Refuse response is in flight so Push Activity does not falsely record `"dismissed"`.
+- **Streamer mode Windows notifications**: Replaced account names in native Windows login toasts with a generic message when Streamer mode is active.
+- **Silent upgrade & uninstall startup preferences**: Preserved existing Windows Run startup preferences during silent installer upgrades, preserved redirected portable Run entries during uninstall (even when upgrading from `v1.0.0`), and surfaced a clear message if a running instance cannot exit because a pending account is still being saved.
+
+### Changed
+
+- **Strict edition detection & temp cleanup**: The updater now checks the registered Inno Setup `InstallLocation` in `HKCU` instead of a neighboring `unins000.exe`, never silently switches editions if the matching asset is absent (showing **View release** instead), and restricts stale (`>= 24h`) temp update directory cleanup to the primary app instance only.
+- **Release tag verification**: Added `.github/scripts/release-version.ps1` to verify that published release tags match both `HEAD` and the Cargo package version before releasing.
+
 ## [v1.0.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0) — 2027-01-02
 
 First stable release of **RiotMobile-2FA-RS** for Windows x64.
