@@ -1,5 +1,16 @@
 # Changelog
 
+## [v1.0.2](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.2) — 2027-01-02
+
+### Fixed
+
+- **Duplicate enrollment recovery**: `save_login` now distinguishes `EditError::Duplicate` from vault write failures so an already-saved seed clears `pending-enrollment.dat` cleanly instead of looping in **Retry save**, and startup recovery checks both seed and PUUID matches.
+- **Busy modal protection**: Focus loss and `Esc` / `✕` no longer dismiss **Export**, **Import** backup unlock, or **QR Confirm** while an operation is actively running, preventing lost completion toasts or errors.
+- **Background push repair modal safety**: Background push repairs no longer clobber an unrelated open dialog (such as **Export**, **Import**, **Rename**, or **Update**), surfacing a non-destructive toast instead, and Settings preserves `Re-register all` busy state across modal reopens.
+- **Async Riot2FA JSON export & cleanup reporting**: Moved destination checks and file writes off the UI thread onto `spawn_blocking`, and separated temporary directory cleanup warnings from export failures.
+- **Stale login profile cleanup safety**: Hardened `%TEMP%\riotmobile2fa_login_*` cleanup to use `symlink_metadata`, skip Windows reparse points, and validate the UUID v4 suffix.
+- **UI polish**: Hid **Apply & Encrypt** when no import rows are present, and added toast feedback if **Refresh Session** is clicked while a sign-in is already active.
+
 ## [v1.0.1](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.1) — 2027-01-02
 
 Focused stability, data-safety, and privacy hotfix for `v1.0.0`.
