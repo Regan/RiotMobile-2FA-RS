@@ -94,8 +94,16 @@ impl MainWindow {
         self.modal = None;
         self.show_toast("Checking QR sign-in request…", cx);
         let api = self.api.clone();
+        let reverse_geocode_enabled = self.settings.reverse_geocode_enabled;
         let task = self.runtime.spawn(async move {
-            let result = qr::fetch(&api, &mut snapshot.account, &suuid, &cluster).await;
+            let result = qr::fetch(
+                &api,
+                &mut snapshot.account,
+                &suuid,
+                &cluster,
+                reverse_geocode_enabled,
+            )
+            .await;
             (snapshot, suuid, cluster, result)
         });
         cx.spawn_in(window, async move |this, cx| {

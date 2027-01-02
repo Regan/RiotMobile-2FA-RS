@@ -1,8 +1,10 @@
 use gpui::{Context, Focusable, Window, prelude::*, px};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 use super::{Account, ActiveModal, ImportTab, MainWindow, TextInput};
 use crate::core::auth_totp::{decode_seed, extract_seed, normalize_seed};
+use crate::core::backup;
 use crate::core::legacy_import::{
     ImportAction, ImportMatchKind, default_legacy_dir, inspect_legacy_source, plan_import,
 };
@@ -14,7 +16,7 @@ impl MainWindow {
     pub fn open_import_modal(
         &mut self,
         tab: ImportTab,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.login_busy {
@@ -22,17 +24,29 @@ impl MainWindow {
             return;
         }
         self.menu_account = None;
+        let weak = cx.entity().downgrade();
+        let backup_passphrase_input = cx.new(|cx| {
+            TextInput::new("Enter backup passphrase", cx)
+                .masked()
+                .with_on_submit(move |_, win, cx| {
+                    let _ = weak.update(cx, |this, cx| this.unlock_encrypted_backup(win, cx));
+                })
+        });
         let share_code_input = cx.new(|cx| TextInput::new("RIOT2FA1-...", cx).multiline(px(96.0)));
-        let manual_name_input = cx.new(|cx| TextInput::new("GameName#TAG", cx));
+        let manual_name_input = cx.new(|cx| TextInput::new("Riot Name#TAG", cx));
         let manual_seed_input = cx.new(|cx| TextInput::new("JBSWY3DP... or otpauth://...", cx));
 
         let default_dir = default_legacy_dir();
         let mut state = ImportModalState {
+            backup_passphrase_input,
             share_code_input,
             manual_name_input,
             manual_seed_input,
             tab,
             source_path: default_dir.clone(),
+            encrypted_backup_path: None,
+            unlocking_backup: false,
+            backup_unlocked: false,
             inspection: None,
             legacy_error: None,
             generation: self.accounts.generation(),
@@ -42,10 +56,11 @@ impl MainWindow {
         };
 
         if let Some(dir) = default_dir {
-            self.populate_legacy_preview(&mut state, dir);
+            self.populate_legacy_preview(&mut state, dir, window, cx);
         } else {
             state.legacy_error = Some(
-                "APPDATA path unavailable. Click Browse… to choose accounts.json.".to_string(),
+                "APPDATA path unavailable. Click Browse… to select an encrypted backup (.r2fabak) or accounts.json."
+                    .to_string(),
             );
         }
 
@@ -53,8 +68,34 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn populate_legacy_preview(&self, state: &mut ImportModalState, path: PathBuf) {
+    fn populate_legacy_preview(
+        &self,
+        state: &mut ImportModalState,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         state.source_path = Some(path.clone());
+        state.status_error = None;
+        if backup::is_encrypted_backup_file(&path) {
+            state.encrypted_backup_path = Some(path);
+            state.unlocking_backup = false;
+            state.backup_unlocked = false;
+            state.inspection = None;
+            state.plan_rows.clear();
+            state.migrate_fcm = false;
+            state.legacy_error = None;
+            state
+                .backup_passphrase_input
+                .update(cx, |input, cx| input.clear(cx));
+            let fh = state.backup_passphrase_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            return;
+        }
+
+        state.encrypted_backup_path = None;
+        state.unlocking_backup = false;
+        state.backup_unlocked = false;
         match inspect_legacy_source(&path) {
             Ok(inspection) => {
                 state.generation = self.accounts.generation();
@@ -70,10 +111,90 @@ impl MainWindow {
                 state.plan_rows.clear();
                 state.migrate_fcm = false;
                 state.legacy_error = Some(format!(
-                    "No Riot2FA data found here ({err}). Click Browse… to select an accounts.json file."
+                    "No Riot2FA data found here ({err}). Click Browse… to choose an encrypted backup (.r2fabak) or accounts.json."
                 ));
             }
         }
+    }
+
+    pub fn unlock_encrypted_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (path, pass) = match &self.modal {
+            Some(ActiveModal::Import(state)) if !state.unlocking_backup => {
+                let Some(path) = state.encrypted_backup_path.clone() else {
+                    return;
+                };
+                let pass =
+                    Zeroizing::new(state.backup_passphrase_input.read(cx).value().to_string());
+                (path, pass)
+            }
+            _ => return,
+        };
+
+        if pass.is_empty() {
+            if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
+                state.status_error = Some("Enter the backup passphrase.".into());
+            }
+            cx.notify();
+            return;
+        }
+
+        if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
+            state.unlocking_backup = true;
+            state.status_error = None;
+        }
+        cx.notify();
+
+        let path_for_task = path.clone();
+        let task = self
+            .runtime
+            .spawn_blocking(move || backup::read_encrypted_backup_file(&path_for_task, &pass));
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let same_file = matches!(
+                    &view.modal,
+                    Some(ActiveModal::Import(s)) if s.encrypted_backup_path.as_ref() == Some(&path)
+                );
+                if !same_file {
+                    return;
+                }
+                match result {
+                    Ok(Ok(accounts)) => {
+                        let plan = plan_import(&view.accounts, &accounts);
+                        let generation = view.accounts.generation();
+                        let pass_input =
+                            if let Some(ActiveModal::Import(state)) = view.modal.as_mut() {
+                                state.unlocking_backup = false;
+                                state.backup_unlocked = true;
+                                state.status_error = None;
+                                state.generation = generation;
+                                state.plan_rows = plan;
+                                Some(state.backup_passphrase_input.clone())
+                            } else {
+                                None
+                            };
+                        if let Some(input) = pass_input {
+                            input.update(cx, |f, cx| f.clear(cx));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(ActiveModal::Import(state)) = view.modal.as_mut() {
+                            state.unlocking_backup = false;
+                            state.status_error = Some(err.to_string());
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(ActiveModal::Import(state)) = view.modal.as_mut() {
+                            state.unlocking_backup = false;
+                            state.status_error = Some("Backup unlock task failed.".into());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn switch_import_tab(
@@ -100,23 +221,36 @@ impl MainWindow {
         }
     }
 
-    pub fn browse_legacy_file(&mut self, cx: &mut Context<Self>) {
+    pub fn browse_legacy_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_dialog_busy {
+            return;
+        }
+        self.file_dialog_busy = true;
         let start = default_legacy_dir().filter(|p| p.exists());
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Select Riot2FA accounts.json")
-            .add_filter("JSON files", &["json"]);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(chosen) = dialog.pick_file() {
-            let mut next_state = match self.modal.clone() {
-                Some(ActiveModal::Import(s)) => s,
-                _ => return,
-            };
-            self.populate_legacy_preview(&mut next_state, chosen);
-            self.modal = Some(ActiveModal::Import(next_state));
-            cx.notify();
-        }
+        cx.spawn_in(window, async move |this, cx| {
+            let mut dialog = rfd::AsyncFileDialog::new()
+                .set_title("Select encrypted backup (.r2fabak) or Riot2FA accounts.json")
+                .add_filter("Backup & Riot2FA files", &["r2fabak", "json"]);
+            if let Some(dir) = start {
+                dialog = dialog.set_directory(dir);
+            }
+            let picked = dialog.pick_file().await.map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.file_dialog_busy = false;
+                window.activate_window();
+                let Some(chosen) = picked else {
+                    return;
+                };
+                let mut next_state = match view.modal.clone() {
+                    Some(ActiveModal::Import(s)) => s,
+                    _ => return,
+                };
+                view.populate_legacy_preview(&mut next_state, chosen, window, cx);
+                view.modal = Some(ActiveModal::Import(next_state));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn cycle_import_row_action(&mut self, row_idx: usize, cx: &mut Context<Self>) {
@@ -204,6 +338,9 @@ impl MainWindow {
                     if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
                         state.tab = ImportTab::Legacy;
                         state.source_path = Some(PathBuf::from("Share Code (Conflict)"));
+                        state.encrypted_backup_path = None;
+                        state.backup_unlocked = false;
+                        state.unlocking_backup = false;
                         state.inspection = None;
                         state.legacy_error = None;
                         state.generation = self.accounts.generation();

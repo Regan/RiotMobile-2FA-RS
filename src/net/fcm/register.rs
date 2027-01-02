@@ -13,6 +13,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::core::auth_totp::record_server_unix_ms;
 use crate::core::models::{
     FcmCredentials, FcmGcmCredentials, FcmInstallation, FcmKeys, FcmRegistration, FcmSection,
     FcmStoredConfig,
@@ -178,6 +179,9 @@ async fn gcm_check_in(
                 let bytes = resp.bytes().await?;
                 let decoded = AndroidCheckinResponse::decode(bytes)
                     .context("failed to decode AndroidCheckinResponse protobuf")?;
+                if let Some(ms) = decoded.time_msec {
+                    record_server_unix_ms(ms);
+                }
                 let aid = decoded
                     .android_id
                     .ok_or_else(|| anyhow!("checkin response missing android_id"))?;

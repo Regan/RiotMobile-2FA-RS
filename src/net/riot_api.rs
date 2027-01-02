@@ -10,7 +10,7 @@ use reqwest::header::{
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::core::auth_totp::get_code;
+use crate::core::auth_totp::{get_code, headers_indicate_cached, record_http_date};
 use crate::core::debug_log::mask;
 use crate::core::errors::ApiError;
 
@@ -270,6 +270,7 @@ impl RiotApiClient {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
+        record_uncached_response_date(&resp_headers);
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(ApiError::from_response(
@@ -578,9 +579,24 @@ fn rso_auth_headers(access_token: &str) -> Result<HeaderMap> {
     Ok(h)
 }
 
+fn record_uncached_response_date(headers: &HeaderMap) {
+    let age = headers.get("age").and_then(|v| v.to_str().ok());
+    let cache_control = headers
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok());
+    if !headers_indicate_cached(age, cache_control)
+        && let Some(date) = headers
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+    {
+        record_http_date(date);
+    }
+}
+
 async fn check_response_text(method: &str, url: &str, resp: reqwest::Response) -> Result<String> {
     let status = resp.status();
     let headers = resp.headers().clone();
+    record_uncached_response_date(&headers);
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
         return Err(ApiError::from_response(

@@ -11,16 +11,19 @@ use crate::core::storage::{AccountVault, AppStorage};
 use crate::net::fcm::{FcmEvent, FcmServiceHandle, FcmStatus};
 use crate::net::riot_api::RiotApiClient;
 use crate::net::updater::check_for_update;
-use crate::platform::autostart::{is_autostart_enabled, set_autostart_enabled};
+use crate::platform::autostart::{
+    AutostartStatus, autostart_status, is_autostart_enabled, set_autostart_enabled,
+};
 use crate::platform::notifications::show_toast_notification;
-use crate::platform::window_ext::TrayWindow;
+use crate::platform::window_ext::{TrayWindow, hwnd_from_gpui_window, set_exclude_from_capture};
 use crate::services::accounts::{AccountId, AccountKey, Accounts};
-use crate::ui::mfa_prompt_window::{MfaPromptWindow, PromptFinishedEvent};
+use crate::ui::mfa_prompt_window::{MfaPromptWindow, PUSH_TTL_SECS, PromptFinishedEvent};
 use crate::ui::modals::{ActiveModal, ImportTab, UpdateModalState};
 use crate::ui::scrollbar::ScrollbarState;
 use crate::ui::text_input::TextInput;
-use gpui::{Context, Entity, Window, prelude::*};
+use gpui::{Context, Entity, FocusHandle, Focusable, KeyDownEvent, Window, prelude::*};
 
+mod export;
 mod import;
 mod login;
 mod push;
@@ -31,7 +34,15 @@ mod updates;
 mod view;
 mod window_state;
 
-const PUSH_TTL_SECS: i64 = 180;
+const MAX_PUSH_ACTIVITY: usize = 25;
+
+#[derive(Debug, Clone)]
+pub struct PushActivityEntry {
+    pub account_name: String,
+    pub outcome: &'static str,
+    pub location: String,
+    pub time_text: String,
+}
 
 /// Global handle to the native Windows system tray so settings toggles refresh the tray menu live.
 pub struct GlobalTray(pub Option<gpui_tray::Tray>);
@@ -74,9 +85,12 @@ pub struct MainWindow {
     remaining_secs: u64,
 
     // Tray Companion interaction state
+    focus_handle: FocusHandle,
     filter_input: Entity<TextInput>,
     scroll_state: ScrollbarState,
     pub import_scroll_state: ScrollbarState,
+    pub settings_scroll_state: ScrollbarState,
+    pub activity_scroll_state: ScrollbarState,
     filter_query: String,
     hovered_account: Option<AccountId>,
     dragging_account: Option<AccountKey>,
@@ -85,13 +99,17 @@ pub struct MainWindow {
 
     // Runtime & status
     fcm_status: FcmStatus,
+    main_hwnd: Option<windows::Win32::Foundation::HWND>,
     tray_window: TrayWindow,
     window_visible: Arc<AtomicBool>,
     login_busy: bool,
     qr_busy: bool,
+    file_dialog_busy: bool,
     active_prompt_suuids: HashSet<String>,
     prompt_done_tx: async_channel::Sender<PromptFinishedEvent>,
     legacy_banner_count: Option<usize>,
+    clock_skew_dismissed: bool,
+    push_activity: Vec<PushActivityEntry>,
 
     // Toast & Modals
     toast_text: Option<String>,
@@ -138,12 +156,22 @@ impl MainWindow {
             None
         };
 
+        let main_hwnd = hwnd_from_gpui_window(window);
+        if settings.hide_from_capture
+            && let Some(hwnd) = main_hwnd
+        {
+            set_exclude_from_capture(hwnd, true);
+        }
+
+        let focus_handle = cx.focus_handle();
         let weak_self = cx.entity().downgrade();
         TrayWindow::observe(window, cx, Self::dismiss_on_focus_loss);
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
                 view.scroll_state.cancel_drag();
                 view.import_scroll_state.cancel_drag();
+                view.settings_scroll_state.cancel_drag();
+                view.activity_scroll_state.cancel_drag();
                 cx.notify();
             }
         })
@@ -155,16 +183,25 @@ impl MainWindow {
                 .is_err()
         });
         let filter_input = cx.new(|cx| {
-            let weak = weak_self.clone();
-            TextInput::search("Search accounts…", cx).with_on_change(move |val, _win, cx| {
-                let q = val.to_string();
-                let _ = weak.update(cx, |this, cx| {
-                    this.filter_query = q;
-                    this.menu_account = None;
-                    this.scroll_state.handle.set_offset(Default::default());
-                    cx.notify();
-                });
-            })
+            let weak_change = weak_self.clone();
+            let weak_submit = weak_self.clone();
+            TextInput::search("Search accounts…", cx)
+                .with_on_change(move |val, _win, cx| {
+                    let q = val.to_string();
+                    let _ = weak_change.update(cx, |this, cx| {
+                        this.filter_query = q;
+                        this.menu_account = None;
+                        this.scroll_state.handle.set_offset(Default::default());
+                        cx.notify();
+                    });
+                })
+                .with_on_submit(move |_, _win, cx| {
+                    let _ = weak_submit.update(cx, |this, cx| {
+                        if this.modal.is_none() {
+                            this.copy_first_visible_code(cx);
+                        }
+                    });
+                })
         });
         let (prompt_done_tx, prompt_done_rx) = async_channel::unbounded();
 
@@ -256,22 +293,29 @@ impl MainWindow {
             cached_codes,
             remaining_frac: frac,
             remaining_secs: secs,
+            focus_handle,
             filter_input,
             scroll_state: ScrollbarState::new(),
             import_scroll_state: ScrollbarState::new(),
+            settings_scroll_state: ScrollbarState::new(),
+            activity_scroll_state: ScrollbarState::new(),
             filter_query: String::new(),
             hovered_account: None,
             dragging_account: None,
             pinned_accounts: HashSet::new(),
             menu_account: None,
             fcm_status: FcmStatus::Connecting,
+            main_hwnd,
             tray_window: TrayWindow::new(!window_visible.load(Ordering::Relaxed)),
             window_visible,
             login_busy: false,
             qr_busy: false,
+            file_dialog_busy: false,
             active_prompt_suuids: HashSet::new(),
             prompt_done_tx,
             legacy_banner_count,
+            clock_skew_dismissed: false,
+            push_activity: Vec::new(),
             toast_text: None,
             toast_deadline: None,
             modal,
@@ -280,6 +324,68 @@ impl MainWindow {
 
     pub fn has_existing_fcm_creds(&self) -> bool {
         self.storage.has_fcm_credentials() && !self.accounts.is_empty()
+    }
+
+    pub fn has_saved_fcm_credentials(&self) -> bool {
+        self.storage.has_fcm_credentials()
+    }
+
+    pub fn settings(&self) -> &AppSettings {
+        &self.settings
+    }
+
+    pub fn push_activity(&self) -> &[PushActivityEntry] {
+        &self.push_activity
+    }
+
+    pub(super) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        match ks.key.as_str() {
+            "f" | "F" if ctrl && self.modal.is_none() => {
+                let fh = self.filter_input.focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if self.modal.is_some() {
+                    self.close_modal(cx);
+                } else if self.menu_account.is_some() {
+                    self.menu_account = None;
+                    cx.notify();
+                } else if !self.filter_query.is_empty() {
+                    self.filter_query.clear();
+                    self.filter_input.update(cx, |input, cx| input.clear(cx));
+                    self.scroll_state.handle.set_offset(Default::default());
+                    cx.notify();
+                } else {
+                    self.hide_to_tray(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_first_visible_code(&mut self, cx: &mut Context<Self>) {
+        let q_lower = self.filter_query.trim().to_lowercase();
+        let first = self
+            .accounts
+            .iter()
+            .enumerate()
+            .find(|(_, a)| q_lower.is_empty() || a.name.to_lowercase().contains(&q_lower))
+            .map(|(idx, a)| (self.accounts.key(idx), a.name.clone()));
+        if let Some((key, name)) = first
+            && let Some(account) = self.accounts.lookup(key)
+            && let Ok(code) = get_code(&account.seed)
+        {
+            self.copy_secret_text(&code, Some(&format!("Copied code for {name}")), cx);
+        }
     }
 
     fn on_tick(&mut self, cx: &mut Context<Self>) {
@@ -392,6 +498,8 @@ impl MainWindow {
                     self.api.clone(),
                     self.runtime.clone(),
                     self.prompt_done_tx.clone(),
+                    self.settings.hide_from_capture,
+                    self.settings.reverse_geocode_enabled,
                     cx,
                 );
             }
@@ -400,20 +508,48 @@ impl MainWindow {
 
     fn handle_prompt_finished(&mut self, evt: PromptFinishedEvent, cx: &mut Context<Self>) {
         match evt {
-            PromptFinishedEvent::Handled { suuid, outcome } => {
+            PromptFinishedEvent::Handled {
+                suuid,
+                account_name,
+                location,
+                time_text,
+                outcome,
+            } => {
                 if let Some(s) = suuid {
                     self.active_prompt_suuids.remove(&s);
                 }
+                self.record_push_activity(PushActivityEntry {
+                    account_name,
+                    outcome,
+                    location,
+                    time_text,
+                });
                 if self.window_visible.load(Ordering::Relaxed) {
                     self.show_toast(format!("Login {outcome}"), cx);
                 }
             }
-            PromptFinishedEvent::Dismissed { suuid } => {
+            PromptFinishedEvent::Dismissed {
+                suuid,
+                account_name,
+                location,
+                time_text,
+            } => {
                 if let Some(s) = suuid {
                     self.active_prompt_suuids.remove(&s);
                 }
+                self.record_push_activity(PushActivityEntry {
+                    account_name,
+                    outcome: "dismissed",
+                    location,
+                    time_text,
+                });
             }
         }
+    }
+
+    fn record_push_activity(&mut self, entry: PushActivityEntry) {
+        self.push_activity.insert(0, entry);
+        self.push_activity.truncate(MAX_PUSH_ACTIVITY);
     }
     fn warn(&mut self, title: &str, message: impl Into<String>, cx: &mut Context<Self>) {
         self.modal = Some(ActiveModal::Notice {
@@ -462,19 +598,63 @@ impl MainWindow {
 
     pub fn open_settings_modal(&mut self, cx: &mut Context<Self>) {
         self.menu_account = None;
+        self.settings_scroll_state
+            .handle
+            .set_offset(Default::default());
         self.modal = Some(ActiveModal::Settings {
-            autostart: is_autostart_enabled(),
+            autostart_status: autostart_status(),
             checking_update: false,
             registering_all_push: false,
         });
         cx.notify();
     }
+
+    pub fn open_activity_modal(&mut self, cx: &mut Context<Self>) {
+        self.activity_scroll_state
+            .handle
+            .set_offset(Default::default());
+        self.modal = Some(ActiveModal::Activity);
+        cx.notify();
+    }
+
+    pub fn fix_autostart_path(&mut self, cx: &mut Context<Self>) {
+        match set_autostart_enabled(true) {
+            Ok(()) => {
+                if let Some(ActiveModal::Settings {
+                    autostart_status: status,
+                    ..
+                }) = self.modal.as_mut()
+                {
+                    *status = AutostartStatus::EnabledCurrent;
+                }
+                if let Some(tray) = cx.try_global::<GlobalTray>().and_then(|g| g.0.clone()) {
+                    let _ = tray.refresh_menu(cx);
+                }
+                self.show_toast("Updated Windows startup path", cx);
+            }
+            Err(err) => {
+                self.modal = Some(ActiveModal::Error {
+                    title: "Auto-Start Failed".to_string(),
+                    message: "Could not update the Windows startup registry entry.".to_string(),
+                    details: describe_error(&err),
+                    expanded: false,
+                    copied: false,
+                });
+                cx.notify();
+            }
+        }
+    }
+
     pub fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
         let next = !is_autostart_enabled();
         match set_autostart_enabled(next) {
             Ok(()) => {
-                if let Some(ActiveModal::Settings { autostart, .. }) = self.modal.as_mut() {
-                    *autostart = next;
+                if let Some(ActiveModal::Settings {
+                    autostart_status: status,
+                    ..
+                }) = self.modal.as_mut()
+                {
+                    *status = autostart_status();
                 }
                 if let Some(tray) = cx.try_global::<GlobalTray>().and_then(|g| g.0.clone()) {
                     let _ = tray.refresh_menu(cx);
@@ -501,9 +681,81 @@ impl MainWindow {
         }
     }
 
+    pub fn toggle_auto_clear_clipboard(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.auto_clear_clipboard;
+        if self.update_settings(|s| s.auto_clear_clipboard = next, cx) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_hide_from_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.settings.hide_from_capture;
+        if self.update_settings(|s| s.hide_from_capture = next, cx) {
+            if let Some(hwnd) = hwnd_from_gpui_window(window) {
+                set_exclude_from_capture(hwnd, next);
+            }
+            self.show_toast(
+                if next {
+                    "Window hidden from screen capture"
+                } else {
+                    "Window visible to screen capture"
+                },
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_reverse_geocode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.settings.reverse_geocode_enabled;
+        if self.update_settings(|s| s.reverse_geocode_enabled = next, cx) {
+            cx.notify();
+        }
+    }
+
+    pub fn browse_custom_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_dialog_busy {
+            return;
+        }
+        self.file_dialog_busy = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Choose Chromium-based browser executable")
+                .add_filter("Executable", &["exe"])
+                .pick_file()
+                .await
+                .map(|h| h.path().to_path_buf());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.file_dialog_busy = false;
+                window.activate_window();
+                if let Some(chosen) = picked {
+                    let path_str = chosen.display().to_string();
+                    if view.update_settings(|s| s.custom_browser_path = Some(path_str), cx) {
+                        view.show_toast("Custom sign-in browser saved", cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_custom_browser(&mut self, cx: &mut Context<Self>) {
+        if self.update_settings(|s| s.custom_browser_path = None, cx) {
+            self.show_toast("Reset browser to auto-detect", cx);
+            cx.notify();
+        }
+    }
+
     pub fn open_vault_folder(&self) {
         let _ = std::fs::create_dir_all(self.storage.base_dir());
         let _ = open::that(self.storage.base_dir());
+    }
+}
+
+impl Focusable for MainWindow {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 fn compute_codes(accounts: &[Account]) -> Vec<String> {

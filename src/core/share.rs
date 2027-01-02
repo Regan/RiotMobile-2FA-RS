@@ -12,6 +12,7 @@ use thiserror::Error;
 use crate::core::models::Account;
 
 pub const SHARE_PREFIX: &str = "RIOT2FA1-";
+const MAX_SHARE_DECOMPRESSED_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ShareError {
@@ -40,14 +41,26 @@ struct SharePayload {
 /// Encodes an account as a `RIOT2FA1-...` share string 100% wire-compatible with
 /// `Askin242/RiotGames-Mobile-2FA-Bypass` (`app/core/share.py`).
 pub fn export_account(account: &Account) -> Result<String, ShareError> {
+    export_account_with_options(account, true)
+}
+
+/// Encodes an account as a `RIOT2FA1-...` share string, optionally excluding live
+/// Riot SSO cookies and access tokens (`include_session = false` exports seed + name + PUUID only).
+pub fn export_account_with_options(
+    account: &Account,
+    include_session: bool,
+) -> Result<String, ShareError> {
     let payload = SharePayload {
         name: Some(account.name.clone()),
         seed: Some(account.seed.clone()),
         puuid: account.puuid.clone(),
-        sso: account.sso.clone(),
-        access_token: account.access_token.clone(),
+        sso: include_session.then(|| account.sso.clone()).flatten(),
+        access_token: include_session
+            .then(|| account.access_token.clone())
+            .flatten(),
     };
-    let raw = serde_json::to_vec(&payload).map_err(|_| ShareError::Corrupted)?;
+    let raw =
+        zeroize::Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| ShareError::Corrupted)?);
 
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     encoder.write_all(&raw).map_err(|_| ShareError::Corrupted)?;
@@ -69,11 +82,14 @@ pub fn import_account(text: &str) -> Result<Account, ShareError> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(clean.trim_end_matches('=')))
         .map_err(|_| ShareError::Corrupted)?;
 
-    let mut decoder = ZlibDecoder::new(&compressed[..]);
-    let mut raw = Vec::new();
+    let mut decoder = ZlibDecoder::new(&compressed[..]).take(MAX_SHARE_DECOMPRESSED_BYTES + 1);
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
     decoder
         .read_to_end(&mut raw)
         .map_err(|_| ShareError::Corrupted)?;
+    if raw.len() as u64 > MAX_SHARE_DECOMPRESSED_BYTES {
+        return Err(ShareError::Corrupted);
+    }
 
     let payload: SharePayload = serde_json::from_slice(&raw).map_err(|_| ShareError::Corrupted)?;
     let seed = payload
@@ -124,6 +140,14 @@ mod tests {
             Some("tok-xyz")
         );
         assert_eq!(decoded.access_token.as_deref(), Some("jwt-token"));
+
+        let seed_only = export_account_with_options(&acct, false).unwrap();
+        let decoded_seed_only = import_account(&seed_only).unwrap();
+        assert_eq!(decoded_seed_only.name, "Player#NA1");
+        assert_eq!(decoded_seed_only.seed, "JBSWY3DPEHPK3PXP");
+        assert_eq!(decoded_seed_only.puuid.as_deref(), Some("abc-123"));
+        assert!(decoded_seed_only.sso.is_none());
+        assert!(decoded_seed_only.access_token.is_none());
     }
 
     #[test]

@@ -1,28 +1,41 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use chrono::{Local, TimeZone};
 use gpui::{
-    App, Bounds, Context, Render, Window, WindowBounds, WindowControlArea, WindowKind,
-    WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, Render, Window, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions, div, prelude::*, px, size,
 };
 
 use crate::core::errors::ApiError;
 use crate::core::models::{Account, MfaPushPayload};
 use crate::net::riot_api::RiotApiClient;
-use crate::platform::window_ext::{hwnd_from_gpui_window, set_window_topmost};
+use crate::platform::window_ext::{
+    hwnd_from_gpui_window, set_exclude_from_capture, set_window_topmost,
+};
 use crate::ui::theme;
 use crate::ui::tooltip::tooltip;
+
+pub const PUSH_TTL_SECS: i64 = 180;
 
 #[derive(Debug, Clone)]
 pub enum PromptFinishedEvent {
     Handled {
         suuid: Option<String>,
+        account_name: String,
+        location: String,
+        time_text: String,
         outcome: &'static str,
     },
     Dismissed {
         suuid: Option<String>,
+        account_name: String,
+        location: String,
+        time_text: String,
     },
 }
 
 pub struct MfaPromptWindow {
+    focus_handle: FocusHandle,
     push: MfaPushPayload,
     account: Account,
     api: RiotApiClient,
@@ -31,21 +44,25 @@ pub struct MfaPromptWindow {
     location_text: String,
     maps_url: Option<String>,
     time_text: String,
+    remaining_secs: Option<i64>,
     status_text: Option<String>,
     busy: bool,
     outcome_sent: bool,
 }
 
 impl MfaPromptWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         push: MfaPushPayload,
         account: Account,
         api: RiotApiClient,
         runtime: tokio::runtime::Handle,
         finished_tx: async_channel::Sender<PromptFinishedEvent>,
+        hide_from_capture: bool,
+        reverse_geocode_enabled: bool,
         cx: &mut App,
     ) {
-        let bounds = Bounds::centered(None, size(px(390.0), px(252.0)), cx);
+        let bounds = Bounds::centered(None, size(px(390.0), px(274.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -60,38 +77,65 @@ impl MfaPromptWindow {
         cx.open_window(options, move |window, cx| {
             if let Some(hwnd) = hwnd_from_gpui_window(window) {
                 set_window_topmost(hwnd, true);
+                if hide_from_capture {
+                    set_exclude_from_capture(hwnd, true);
+                }
             }
-            cx.new(|cx| Self::new(push, account, api, runtime, finished_tx, window, cx))
+            cx.new(|cx| {
+                Self::new(
+                    push,
+                    account,
+                    api,
+                    runtime,
+                    finished_tx,
+                    reverse_geocode_enabled,
+                    window,
+                    cx,
+                )
+            })
         })
         .detach_and_log_err(cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         push: MfaPushPayload,
         account: Account,
         api: RiotApiClient,
         runtime: tokio::runtime::Handle,
         finished_tx: async_channel::Sender<PromptFinishedEvent>,
+        reverse_geocode_enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         let time_text = format_attempted_time(push.attempted_at);
+        let remaining_secs = compute_remaining_secs(push.attempted_at);
         let (location_text, maps_url) = match (
             push.geolocation_latitude.clone(),
             push.geolocation_longitude.clone(),
         ) {
             (Some(lat), Some(lon)) => {
                 let url = format!("https://www.google.com/maps?q={lat},{lon}");
-                ("Locating…".to_string(), Some(url))
+                let initial = if reverse_geocode_enabled {
+                    "Locating…".to_string()
+                } else {
+                    format!("{lat}, {lon}")
+                };
+                (initial, Some(url))
             }
             _ => ("Unknown".to_string(), None),
         };
 
-        // Start async Nominatim reverse-geocoding if coordinates exist
-        if let (Some(lat), Some(lon)) = (
-            push.geolocation_latitude.clone(),
-            push.geolocation_longitude.clone(),
-        ) {
+        // Start async Nominatim reverse-geocoding if enabled and coordinates exist.
+        if reverse_geocode_enabled
+            && let (Some(lat), Some(lon)) = (
+                push.geolocation_latitude.clone(),
+                push.geolocation_longitude.clone(),
+            )
+        {
             let api_clone = api.clone();
             let rt = runtime.clone();
             cx.spawn_in(window, async move |this, cx| {
@@ -110,7 +154,31 @@ impl MfaPromptWindow {
             .detach();
         }
 
+        // Update remaining TTL every second when the push carries an attempt timestamp.
+        if push.attempted_at.is_some() {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            view.remaining_secs = compute_remaining_secs(view.push.attempted_at);
+                            if view.remaining_secs == Some(0) && !view.busy {
+                                view.status_text = Some("This login request has expired.".into());
+                            }
+                            cx.notify();
+                            view.remaining_secs.is_some_and(|s| s > 0)
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         Self {
+            focus_handle,
             push,
             account,
             api,
@@ -119,14 +187,25 @@ impl MfaPromptWindow {
             location_text,
             maps_url,
             time_text,
+            remaining_secs,
             status_text: None,
             busy: false,
             outcome_sent: false,
         }
     }
 
+    fn is_expired(&self) -> bool {
+        self.remaining_secs == Some(0)
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, _cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            self.dismiss(window);
+        }
+    }
+
     fn respond(&mut self, approve: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.is_expired() {
             return;
         }
         let (Some(suuid), Some(cluster), Some(puuid)) = (
@@ -166,6 +245,9 @@ impl MfaPromptWindow {
                     view.outcome_sent = true;
                     let _ = view.finished_tx.try_send(PromptFinishedEvent::Handled {
                         suuid: view.push.suuid.clone(),
+                        account_name: view.push.display_riot_id(&view.account.name),
+                        location: view.location_text.clone(),
+                        time_text: view.time_text.clone(),
                         outcome: if approve { "approved" } else { "denied" },
                     });
                     window.remove_window();
@@ -198,6 +280,9 @@ impl MfaPromptWindow {
             self.outcome_sent = true;
             let _ = self.finished_tx.try_send(PromptFinishedEvent::Dismissed {
                 suuid: self.push.suuid.clone(),
+                account_name: self.push.display_riot_id(&self.account.name),
+                location: self.location_text.clone(),
+                time_text: self.time_text.clone(),
             });
         }
         window.remove_window();
@@ -209,8 +294,17 @@ impl Drop for MfaPromptWindow {
         if !self.outcome_sent {
             let _ = self.finished_tx.try_send(PromptFinishedEvent::Dismissed {
                 suuid: self.push.suuid.clone(),
+                account_name: self.push.display_riot_id(&self.account.name),
+                location: self.location_text.clone(),
+                time_text: self.time_text.clone(),
             });
         }
+    }
+}
+
+impl Focusable for MfaPromptWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
@@ -218,8 +312,30 @@ impl Render for MfaPromptWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let who = self.push.display_riot_id(&self.account.name);
         let maps_url = self.maps_url.clone();
+        let expired = self.is_expired();
+        let expiry_display = self.remaining_secs.map(|secs| {
+            if secs <= 0 {
+                ("Expired".to_string(), theme::danger())
+            } else if secs < 60 {
+                (
+                    format!("{secs}s"),
+                    if secs <= 30 {
+                        theme::warn()
+                    } else {
+                        theme::subtext()
+                    },
+                )
+            } else {
+                (
+                    format!("{}m {:02}s", secs / 60, secs % 60),
+                    theme::subtext(),
+                )
+            }
+        });
 
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
             .size_full()
@@ -379,7 +495,22 @@ impl Render for MfaPromptWindow {
                                             .text_color(theme::subtext())
                                             .child(self.time_text.clone()),
                                     ),
-                            ),
+                            )
+                            .when_some(expiry_display, |el, (label, color)| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(div().text_color(theme::muted()).child("Expires in"))
+                                        .child(
+                                            div()
+                                                .font_family(theme::MONO_FONT)
+                                                .text_color(color)
+                                                .child(label),
+                                        ),
+                                )
+                            }),
                     )
                     .when_some(self.status_text.clone(), |el, st| {
                         el.child(div().text_xs().text_color(theme::warn()).child(st))
@@ -391,6 +522,7 @@ impl Render for MfaPromptWindow {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
+                            .when(expired, |el| el.opacity(0.45))
                             .child(
                                 div()
                                     .id("btn-refuse")
@@ -406,9 +538,10 @@ impl Render for MfaPromptWindow {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
-                                    .cursor_pointer()
-                                    .hover(|s| {
-                                        s.bg(theme::danger_bg()).border_color(theme::danger())
+                                    .when(!expired, |el| {
+                                        el.cursor_pointer().hover(|s| {
+                                            s.bg(theme::danger_bg()).border_color(theme::danger())
+                                        })
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond(false, window, cx);
@@ -430,8 +563,9 @@ impl Render for MfaPromptWindow {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::btn_primary_text())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::btn_primary_hover()))
+                                    .when(!expired, |el| {
+                                        el.cursor_pointer().hover(|s| s.bg(theme::btn_primary_hover()))
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond(true, window, cx);
                                     }))
@@ -440,6 +574,16 @@ impl Render for MfaPromptWindow {
                     ),
             )
     }
+}
+
+fn compute_remaining_secs(attempted_at_ms: Option<i64>) -> Option<i64> {
+    let ms = attempted_at_ms?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let age = now_secs - (ms / 1000);
+    Some((PUSH_TTL_SECS - age).max(0))
 }
 
 pub fn format_attempted_time(attempted_at_ms: Option<i64>) -> String {

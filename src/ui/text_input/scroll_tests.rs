@@ -170,6 +170,83 @@ fn scrollbar_drag_and_filter_wheel() {
                 let cleared = click(clear_point);
                 let outside_again = click(pos(55.0, 50.0));
                 let inside = click(position);
+
+                // Verify mouse drag selection (drifting vertically below the box) and double-click select-all.
+                field.update(cx, |input, cx| input.set_value("Player#NA1", cx));
+                draw(window, cx);
+                let b = scroll.bounds();
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: point(b.right() - px(4.0), b.center().y),
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(b.left() - px(10.0), b.bottom() + px(30.0)),
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: point(b.left() - px(10.0), b.bottom() + px(30.0)),
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(window, cx);
+                let dragged_sel = field.read(cx).buffer.selected_text().to_owned();
+
+                // Click once to clear selection, then double-click to highlight everything.
+                let click_pos = point(b.left() + px(14.0), b.center().y);
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: click_pos,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: click_pos,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(window, cx);
+                let after_single = field.read(cx).buffer.selected_text().to_owned();
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position: click_pos,
+                        click_count: 2,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position: click_pos,
+                        click_count: 2,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                draw(window, cx);
+                let dbl_sel = field.read(cx).buffer.selected_text().to_owned();
+
                 send.send((
                     max,
                     sideways,
@@ -180,6 +257,9 @@ fn scrollbar_drag_and_filter_wheel() {
                     caret_offset,
                     filter_x,
                     [outside, cleared, outside_again, inside],
+                    dragged_sel,
+                    after_single,
+                    dbl_sel,
                 ))
                 .unwrap();
             })
@@ -188,8 +268,20 @@ fn scrollbar_drag_and_filter_wheel() {
         })
         .detach();
     });
-    let (max, sideways, down, up, released, placeholder, caret_offset, filter_x, clicks) =
-        receive.recv().unwrap();
+    let (
+        max,
+        sideways,
+        down,
+        up,
+        released,
+        placeholder,
+        caret_offset,
+        filter_x,
+        clicks,
+        dragged_sel,
+        after_single,
+        dbl_sel,
+    ) = receive.recv().unwrap();
     assert_eq!(max, px(600.0));
     assert_eq!(sideways, px(0.0));
     assert!(down < px(-250.0) && down > px(-280.0), "{down:?}");
@@ -202,5 +294,8 @@ fn scrollbar_drag_and_filter_wheel() {
     );
     assert_eq!(filter_x, px(0.0));
     assert_eq!(clicks, [(false, 100), (true, 0), (false, 0), (true, 0)]);
+    assert_eq!(dragged_sel, "Player#NA1");
+    assert_eq!(after_single, "");
+    assert_eq!(dbl_sel, "Player#NA1");
     assert_eq!(queries.try_iter().collect::<Vec<_>>(), [""]);
 }

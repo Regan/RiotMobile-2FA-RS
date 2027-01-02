@@ -71,9 +71,18 @@ For a background edit, take a `Snapshot` with the account and its key. Run the r
 
 The [FCM supervisor](../src/net/fcm/mod.rs) sends status and push events to GPUI. The main window matches each request to a stored Riot account ID, drops timestamped requests older than 180 seconds, and suppresses duplicate open prompts by request ID when available. The [prompt window](../src/ui/mfa_prompt_window.rs) reports completion or dismissal so the main window can release that ID.
 
-### Imports
+### Imports, exports, and backups
 
-[`plan_import`](../src/core/legacy_import.rs) compares incoming accounts with the current list. The [import handler](../src/ui/main_window/import.rs) commits the reviewed plan before [migration](../src/services/import.rs) merges push history and optionally saves device credentials. Failures in those later steps produce warnings while preserving the account changes.
+[`backup`](../src/core/backup.rs) handles portable passphrase-encrypted `.r2fabak` backups (Argon2id + AES-256-GCM with canonical header AAD and bounded KDF parameters) as well as unencrypted Riot2FA-compatible folder exports (`accounts.json` and optional FCM files).
+
+[`plan_import`](../src/core/legacy_import.rs) compares incoming accounts from either legacy Riot2FA files, unlocked `.r2fabak` backups, or share codes against the current list. The [import handler](../src/ui/main_window/import.rs) commits the reviewed plan before [migration](../src/services/import.rs) merges push history and optionally saves device credentials. Failures in those later steps produce warnings while preserving the account changes.
+
+### Clipboard, screen capture, and clock-skew hygiene
+
+- [`clipboard`](../src/platform/clipboard.rs) copies codes, seeds, and share codes using Windows privacy formats (`CanIncludeInClipboardHistory = 0`, `CanUploadClipboardContent = 0`, `ExcludeClipboardContentFromMonitorProcessing`) and optionally clears the clipboard after 30 seconds only if its Unicode text still matches the copied secret's SHA-256 hash.
+- [`window_ext::set_exclude_from_capture`](../src/platform/window_ext.rs) applies `WDA_EXCLUDEFROMCAPTURE` to the QR scanner overlay and, when Streamer mode is enabled, to both the main window and push prompts.
+- [`auth_totp`](../src/core/auth_totp.rs) compares live uncached server timestamps (Google GCM checkin / MCS login timestamps and uncached Riot API `Date` headers) against local time and flags clock skew of 15 seconds or more.
+- [`Account`](../src/core/models.rs) and FCM credential structs zeroize sensitive fields on drop.
 
 Clones of `AppStorage` share a lock for push history and a revision counter for device credentials. The lock serializes history merges. The revision prevents an older registration request from overwriting credentials imported while it was running.
 

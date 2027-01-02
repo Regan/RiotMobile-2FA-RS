@@ -1,8 +1,8 @@
-use gpui::{ClipboardItem, Context, Render, Window, div, prelude::*, px};
+use gpui::{Context, Render, Window, div, prelude::*, px};
 
 use super::{AccountKey, ActiveModal, FcmStatus, ImportTab, MainWindow};
-use crate::core::auth_totp::format_code_spaced;
-use crate::core::share::export_account;
+use crate::core::auth_totp::{detected_clock_skew_secs, format_code_spaced};
+use crate::core::share::export_account_with_options;
 use crate::ui::countdown_ring::countdown_ring;
 use crate::ui::modals::render_modal_overlay;
 use crate::ui::scrollbar::vertical_scrollbar;
@@ -71,7 +71,13 @@ impl Render for MainWindow {
             .collect();
         let has_filtered = !card_elements.is_empty();
 
+        let clock_skew = (!self.clock_skew_dismissed)
+            .then(detected_clock_skew_secs)
+            .flatten();
+
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .relative()
             .flex()
             .flex_col()
@@ -231,6 +237,51 @@ impl Render for MainWindow {
                             }),
                     ),
             )
+            // Optional Clock-Skew Warning Banner
+            .when_some(clock_skew, |el, skew| {
+                let dir = if skew > 0 { "ahead" } else { "behind" };
+                let secs = skew.abs();
+                el.child(
+                    div()
+                        .mx(px(12.0))
+                        .mb(px(8.0))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(theme::warn_bg())
+                        .border_1()
+                        .border_color(theme::warn_border())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .flex_none()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::warn())
+                                .child(format!(
+                                    "Windows clock is {secs}s {dir} — 2FA codes may be rejected."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("clock-skew-dismiss")
+                                .tooltip(tooltip("Dismiss clock warning for this session"))
+                                .px(px(4.0))
+                                .text_xs()
+                                .text_color(theme::warn())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clock_skew_dismissed = true;
+                                    cx.notify();
+                                }))
+                                .child("✕"),
+                        ),
+                )
+            })
             // Optional First-Run Python Auto-Detect Banner
             .when_some(self.legacy_banner_count, |el, count| {
                 el.child(
@@ -487,8 +538,7 @@ impl MainWindow {
         if let Some(account) = self.accounts.lookup(key)
             && let Ok(code) = crate::core::auth_totp::get_code(&account.seed)
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(code));
-            self.show_toast("Copied to clipboard", cx);
+            self.copy_secret_text(&code, Some("Copied to clipboard"), cx);
         }
     }
 
@@ -503,7 +553,8 @@ impl MainWindow {
         let id = key.id;
         let is_pinned = self.pinned_accounts.contains(&id);
         let is_revealed = is_pinned
-            || (drag_from.is_none()
+            || (self.modal.is_none()
+                && drag_from.is_none()
                 && self.hovered_account == Some(id)
                 && !self.scroll_state.is_dragging());
         let menu_open = self.menu_account == Some(id);
@@ -807,6 +858,15 @@ impl MainWindow {
                     this.refresh_session_via_login(key, window, cx);
                 }),
             ))
+            .child(menu_item(
+                ("m-rename", orig_idx),
+                "Rename",
+                "Edit the display name for this account",
+                theme::text(),
+                cx.listener(move |this, _, window, cx| {
+                    this.open_rename_modal(key, window, cx);
+                }),
+            ))
             .child(div().my(px(4.0)).h(px(1.0)).bg(theme::border()))
             .child(menu_item(
                 ("m-view", orig_idx),
@@ -833,28 +893,32 @@ impl MainWindow {
                 theme::text(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
-                    let Some(account) = this.accounts.lookup(key) else {
+                    let Some(seed) = this.accounts.lookup(key).map(|a| a.seed.clone()) else {
                         return;
                     };
-                    cx.write_to_clipboard(ClipboardItem::new_string(account.seed.clone()));
-                    this.show_toast("Copied Base32 seed", cx);
+                    this.copy_secret_text(&seed, Some("Copied Base32 seed"), cx);
                 }),
             ))
             .child(menu_item(
                 ("m-share", orig_idx),
                 "Share Account",
-                "Export the seed and any saved session. Keep it private.",
+                "Export a RIOT2FA1 share code for one account. Keep it private.",
                 theme::text(),
                 cx.listener(move |this, _, _, cx| {
                     this.menu_account = None;
                     let Some(account) = this.accounts.lookup(key) else {
                         return;
                     };
-                    match export_account(account) {
+                    let has_session = account.has_sso() || account.access_token.is_some();
+                    let include_session = has_session;
+                    match export_account_with_options(account, include_session) {
                         Ok(code) => {
                             this.modal = Some(ActiveModal::Share {
+                                key,
                                 name: account.name.clone(),
                                 code,
+                                has_session,
+                                include_session,
                                 copied: false,
                             });
                         }

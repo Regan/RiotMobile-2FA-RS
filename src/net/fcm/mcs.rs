@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::core::auth_totp::record_server_unix_ms;
 use crate::core::models::{FcmCredentials, MfaPushPayload};
 use crate::net::fcm::ece_aesgcm::decrypt_aesgcm;
 use crate::net::fcm::proto::{
@@ -241,6 +242,9 @@ pub async fn run_mcs_session(
                                         err.code,
                                         err.message
                                     ));
+                                }
+                                if let Some(ts) = resp.server_timestamp {
+                                    record_server_unix_ms(ts);
                                 }
                                 tracing::info!("Logged in to Google MCS push stream");
                                 on_event(McsOutput::Connected);

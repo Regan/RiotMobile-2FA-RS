@@ -23,6 +23,18 @@ impl MainWindow {
     }
 
     pub fn reregister_push_all_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let keys: Vec<AccountKey> = (0..self.accounts.len())
+            .filter(|&i| self.accounts[i].has_sso() || self.accounts[i].access_token.is_some())
+            .map(|i| self.accounts.key(i))
+            .collect();
+        if keys.is_empty() {
+            self.warn(
+                "No SSO Accounts",
+                "None of your saved accounts have a Riot login session. Use ⋮ → Refresh Session (Login) on an account first.",
+                cx,
+            );
+            return;
+        }
         if let Some(ActiveModal::Settings {
             registering_all_push,
             ..
@@ -34,9 +46,6 @@ impl MainWindow {
             *registering_all_push = true;
             cx.notify();
         }
-        let keys = (0..self.accounts.len())
-            .map(|i| self.accounts.key(i))
-            .collect();
         self.start_push_repair(keys, Mode::All, window, cx);
     }
 

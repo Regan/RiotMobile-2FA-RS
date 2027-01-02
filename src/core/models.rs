@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use crate::core::auth_totp::normalize_seed;
 
@@ -82,6 +83,20 @@ impl Account {
     }
 }
 
+impl Drop for Account {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+        if let Some(token) = &mut self.access_token {
+            token.zeroize();
+        }
+        if let Some(sso) = &mut self.sso {
+            for val in sso.values_mut() {
+                val.zeroize();
+            }
+        }
+    }
+}
+
 /// Exact JSON schema compatible with Python `firebase-messaging` (`fcm_credentials.json`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FcmCredentials {
@@ -110,6 +125,13 @@ pub struct FcmGcmCredentials {
     pub extra: HashMap<String, Value>,
 }
 
+impl Drop for FcmGcmCredentials {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.security_token.zeroize();
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FcmKeys {
     pub public: String,
@@ -117,6 +139,13 @@ pub struct FcmKeys {
     pub secret: String,
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+impl Drop for FcmKeys {
+    fn drop(&mut self) {
+        self.private.zeroize();
+        self.secret.zeroize();
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,6 +168,12 @@ pub struct FcmRegistration {
     pub extra: HashMap<String, Value>,
 }
 
+impl Drop for FcmRegistration {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FcmInstallation {
     pub token: String,
@@ -154,6 +189,13 @@ pub struct FcmInstallation {
     pub extra: HashMap<String, Value>,
 }
 
+impl Drop for FcmInstallation {
+    fn drop(&mut self) {
+        self.token.zeroize();
+        self.refresh_token.zeroize();
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FcmStoredConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,7 +208,11 @@ pub struct FcmStoredConfig {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
     pub tray_hint_shown: bool,
@@ -174,13 +220,29 @@ pub struct AppSettings {
     pub legacy_import_dismissed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_browser_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_x: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_y: Option<f32>,
+    #[serde(default = "default_true")]
+    pub auto_clear_clipboard: bool,
+    #[serde(default)]
+    pub hide_from_capture: bool,
+    #[serde(default = "default_true")]
+    pub reverse_geocode_enabled: bool,
     /// Preserve newer settings when toggling one preference in an older build.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            tray_hint_shown: false,
+            legacy_import_dismissed: false,
+            custom_browser_path: None,
+            auto_clear_clipboard: true,
+            hide_from_capture: false,
+            reverse_geocode_enabled: true,
+            extra: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -318,5 +380,14 @@ mod tests {
             .insert("custom".into(), Value::from("private-extra"));
         assert_eq!(format!("{account:?}"), "Account([REDACTED])");
         assert!(!format!("{:#?}", [account]).contains("private-"));
+    }
+
+    #[test]
+    fn settings_defaults_match_empty_json() {
+        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
+        let def = AppSettings::default();
+        assert!(parsed.auto_clear_clipboard && def.auto_clear_clipboard);
+        assert!(parsed.reverse_geocode_enabled && def.reverse_geocode_enabled);
+        assert!(!parsed.hide_from_capture && !def.hide_from_capture);
     }
 }

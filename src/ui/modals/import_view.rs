@@ -53,7 +53,7 @@ pub(super) fn render_import_modal(
         .border_color(theme::border())
         .child(tab_btn(
             "imp-tab-legacy",
-            "From Riot2FA",
+            "From File",
             ImportTab::Legacy,
             state.tab == ImportTab::Legacy,
         ))
@@ -98,7 +98,38 @@ pub(super) fn render_import_modal(
                 }
             }
 
-            let rows_list = if let Some(err) = &state.legacy_error {
+            let awaiting_backup_unlock =
+                state.encrypted_backup_path.is_some() && !state.backup_unlocked;
+
+            let rows_list = if awaiting_backup_unlock {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::subtext())
+                            .child("Enter the passphrase used when exporting this encrypted backup:"),
+                    )
+                    .child(state.backup_passphrase_input.clone())
+                    .when_some(state.status_error.clone(), |el, err| {
+                        el.child(div().text_xs().text_color(theme::danger()).child(err))
+                    })
+                    .child(div().flex().justify_end().child(primary_btn(
+                        "imp-backup-unlock",
+                        if state.unlocking_backup {
+                            "Unlocking…"
+                        } else {
+                            "Unlock"
+                        },
+                        cx.listener(|this, _, window, cx| {
+                            this.unlock_encrypted_backup(window, cx);
+                        }),
+                    )))
+                    .into_any_element()
+            } else if let Some(err) = &state.legacy_error {
                 div()
                     .p(px(12.0))
                     .text_xs()
@@ -295,8 +326,8 @@ pub(super) fn render_import_modal(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::btn_hover()))
                                 .flex_none()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.browse_legacy_file(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_legacy_file(window, cx);
                                 }))
                                 .child("Browse…"),
                         ),
@@ -418,13 +449,15 @@ pub(super) fn render_import_modal(
                                 .justify_end()
                                 .gap(px(6.0))
                                 .child(secondary_btn("imp-cancel", "Cancel", cx.listener(|this, _, _, cx| this.close_modal(cx))))
-                                .child(primary_btn(
-                                    "imp-apply",
-                                    "Apply & Encrypt",
-                                    cx.listener(|this, _, window, cx| {
-                                        this.apply_legacy_import(window, cx);
-                                    }),
-                                )),
+                                .when(!awaiting_backup_unlock, |el| {
+                                    el.child(primary_btn(
+                                        "imp-apply",
+                                        "Apply & Encrypt",
+                                        cx.listener(|this, _, window, cx| {
+                                            this.apply_legacy_import(window, cx);
+                                        }),
+                                    ))
+                                }),
                         ),
                 )
                 .into_any_element()
@@ -469,7 +502,7 @@ pub(super) fn render_import_modal(
                 div()
                     .text_xs()
                     .text_color(theme::subtext())
-                    .child("Account name (e.g. GameName#TAG):"),
+                    .child("Account name (e.g. Riot Name#TAG):"),
             )
             .child(state.manual_name_input.clone())
             .child(

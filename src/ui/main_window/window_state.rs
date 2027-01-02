@@ -74,7 +74,7 @@ impl MainWindow {
         self.pinned_accounts.clear();
         if matches!(
             self.modal,
-            Some(ActiveModal::ViewSeed { .. } | ActiveModal::Share { .. })
+            Some(ActiveModal::ViewSeed { .. } | ActiveModal::Share { .. } | ActiveModal::Export(_))
         ) {
             self.close_modal(cx);
         }
@@ -85,11 +85,7 @@ impl MainWindow {
 
     pub(super) fn dismiss_on_focus_loss(&mut self, hwnd: HWND, cx: &mut Context<Self>) {
         // Browser sign-in and scanning intentionally transfer focus away from the flyout.
-        if self.login_busy
-            || self.qr_busy
-            || !self.window_visible.load(Ordering::Relaxed)
-            || !has_tray(cx)
-        {
+        if self.should_keep_open_on_focus_loss() || !has_tray(cx) {
             return;
         }
         // Preserve an import in progress when switching away to copy a code.

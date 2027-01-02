@@ -1,4 +1,5 @@
 pub mod auth_totp;
+pub mod backup;
 pub mod debug_log;
 pub mod dpapi;
 pub mod errors;

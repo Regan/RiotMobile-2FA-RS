@@ -138,7 +138,7 @@ mod tests {
             Err(PushError::Registration)
         );
         assert_eq!(a.access_token.as_deref(), Some("new"));
-        assert_eq!(a.sso.unwrap()["ssid"], "rotated");
+        assert_eq!(a.sso.as_ref().unwrap()["ssid"], "rotated");
     }
 
     #[tokio::test]

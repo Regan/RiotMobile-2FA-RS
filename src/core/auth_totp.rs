@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::DateTime;
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -9,6 +11,9 @@ use zeroize::Zeroizing;
 
 pub const PERIOD: u64 = 30;
 pub const DIGITS: u32 = 6;
+pub const CLOCK_SKEW_WARN_SECS: i64 = 15;
+
+static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -97,6 +102,71 @@ pub fn remaining_in_period() -> (u64, f32, u64) {
     (step, frac, sec)
 }
 
+/// Computes `(local_secs - server_secs)` from an HTTP `Date` header (RFC 2822).
+pub fn parse_http_date_skew(date_header: &str, local_unix_secs: i64) -> Option<i64> {
+    let server_secs = DateTime::parse_from_rfc2822(date_header.trim())
+        .ok()?
+        .timestamp();
+    Some(local_unix_secs - server_secs)
+}
+
+/// Records the latest observed clock skew from an authoritative uncached server timestamp (ms).
+pub fn record_server_unix_ms(server_unix_ms: i64) {
+    // Ignore sentinel/zero values (must be after 2020-01-01 UTC).
+    if server_unix_ms < 1_577_836_800_000 {
+        return;
+    }
+    let local_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let server_secs = server_unix_ms / 1000;
+    CLOCK_SKEW_SECS.store(local_secs - server_secs, Ordering::Relaxed);
+}
+
+/// Records the latest observed clock skew from an uncached HTTPS response's `Date` header.
+pub fn record_http_date(date_header: &str) {
+    let local_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    if let Some(skew) = parse_http_date_skew(date_header, local_secs) {
+        CLOCK_SKEW_SECS.store(skew, Ordering::Relaxed);
+    }
+}
+
+/// Returns `true` if response headers suggest a cached HTTP response whose `Date` header
+/// may reflect cache-fill time rather than the current server clock.
+pub fn headers_indicate_cached(age: Option<&str>, cache_control: Option<&str>) -> bool {
+    if age.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0") {
+        return true;
+    }
+    let Some(cc) = cache_control else {
+        return false;
+    };
+    let lower = cc.to_ascii_lowercase();
+    if lower.contains("no-store") || lower.contains("no-cache") {
+        return false;
+    }
+    for directive in lower.split(',').map(str::trim) {
+        if let Some(val) = directive
+            .strip_prefix("max-age=")
+            .or_else(|| directive.strip_prefix("s-maxage="))
+            && val.trim().parse::<u64>().is_ok_and(|secs| secs > 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the observed local clock skew in seconds if it meets or exceeds `CLOCK_SKEW_WARN_SECS`.
+/// Positive means the local PC clock is ahead of server time; negative means behind.
+pub fn detected_clock_skew_secs() -> Option<i64> {
+    let skew = CLOCK_SKEW_SECS.load(Ordering::Relaxed);
+    (skew.abs() >= CLOCK_SKEW_WARN_SECS).then_some(skew)
+}
+
 /// Extracts a Base32 TOTP seed from a raw secret string or an `otpauth://` / `http(s)://` URL.
 pub fn extract_seed(input: &str) -> Option<String> {
     let s = input.trim();
@@ -167,5 +237,29 @@ mod tests {
         assert_eq!(extract_seed("  JBSWY3DP  ").as_deref(), Some("JBSWY3DP"));
         assert_eq!(extract_seed("https://example.com/no-query"), None);
         assert_eq!(extract_seed("   "), None);
+    }
+
+    #[test]
+    fn http_date_skew_parses_rfc2822() {
+        let server_ts = 1_798_848_000; // Sat, 02 Jan 2027 00:00:00 GMT
+        assert_eq!(
+            parse_http_date_skew("Sat, 02 Jan 2027 00:00:00 GMT", server_ts + 42),
+            Some(42)
+        );
+        assert_eq!(
+            parse_http_date_skew("Sat, 02 Jan 2027 00:00:00 GMT", server_ts - 20),
+            Some(-20)
+        );
+        assert_eq!(parse_http_date_skew("not a date", server_ts), None);
+        assert!(headers_indicate_cached(
+            None,
+            Some("public, max-age=60, s-maxage=60")
+        ));
+        assert!(headers_indicate_cached(Some("12"), None));
+        assert!(!headers_indicate_cached(
+            None,
+            Some("no-store, no-cache, max-age=0")
+        ));
+        assert!(!headers_indicate_cached(None, None));
     }
 }

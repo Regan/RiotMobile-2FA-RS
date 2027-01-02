@@ -13,17 +13,23 @@ pub(crate) async fn fetch(
     account: &mut Account,
     suuid: &str,
     cluster: &str,
+    reverse_geocode_enabled: bool,
 ) -> anyhow::Result<Request> {
     let token = access_token(api, account).await?;
     let info = api.qr_session_info(token, suuid, cluster).await?;
     let geo = QrGeoInfo::from_session_info(&info);
     let (location, maps_url) = match (geo.lat, geo.lon) {
-        (Some(lat), Some(lon)) => (
-            api.reverse_geocode(&lat, &lon)
-                .await
-                .unwrap_or_else(|| format!("{lat}, {lon}")),
-            Some(format!("https://www.google.com/maps?q={lat},{lon}")),
-        ),
+        (Some(lat), Some(lon)) => {
+            let resolved = if reverse_geocode_enabled {
+                api.reverse_geocode(&lat, &lon).await
+            } else {
+                None
+            };
+            (
+                resolved.unwrap_or_else(|| format!("{lat}, {lon}")),
+                Some(format!("https://www.google.com/maps?q={lat},{lon}")),
+            )
+        }
         _ => ("Unknown".to_string(), None),
     };
     Ok(Request {
