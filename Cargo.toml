@@ -40,7 +40,7 @@ base64 = "0.22"
 url = "2.5"
 
 # Pure-Rust cryptography (HMAC-SHA256 TOTP + RFC/draft aesgcm ECE)
-hmac = "0.12"
+hmac = "0.13"
 sha2 = "0.10"
 hkdf = "0.12"
 p256 = { version = "0.13", features = ["ecdh", "pkcs8", "std"] }
