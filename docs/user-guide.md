@@ -1,6 +1,15 @@
 # Windows user guide
 
-[Quick start](../README.md#quick-start) · [Import & Export](#import-and-export) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy-and-storage)
+[Quick start](../README.md#quick-start) · [Installation](#installation) · [Import & Export](#import-and-export) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy-and-storage)
+
+## Installation
+
+Choose either Windows x64 edition from [Releases](https://github.com/Regan/RiotMobile-2FA-RS/releases):
+
+- **Windows Installer (`RiotMobile-2FA-RS-setup.exe`)** *(recommended)* — Installs per-user into `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS\RiotMobile-2FA-RS.exe` without requiring administrator rights. Creates a Start Menu shortcut with `AppUserModelID` (`regan.riotmobile2fa.rs`) for proper Windows toast branding, offers optional Desktop shortcut and Windows startup tasks, and registers cleanly in Add/Remove Programs. Uninstalling preserves your encrypted vault in `%APPDATA%\RiotMobile-2FA-RS\` by default (with an interactive confirmation defaulting to **No**).
+- **Portable (`RiotMobile-2FA-RS-portable.exe`)** — Single standalone executable with no installation step. Keep it in a permanent folder so Windows auto-start (if enabled) stays valid.
+
+**Switching between Portable and Installer:** Both editions read the exact same encrypted vault in `%APPDATA%\RiotMobile-2FA-RS\`. Quit the old copy from the tray menu before starting the other. If you had **Start with Windows** enabled, open **Settings** and click **Fix path** if it notices the moved executable.
 
 ## Verify the download
 
@@ -28,88 +37,94 @@ gh attestation verify .\RiotMobile-2FA-RS-setup.exe -R Regan/RiotMobile-2FA-RS
 | --- | --- |
 | An encrypted `.r2fabak` backup | **Import → From File → Browse…**, then enter your passphrase to preview and restore. |
 | The original Riot2FA app | **Import → From File**. Review the preview before saving. |
-| A `RIOT2FA1-` export | **Import → Share Code**. The export includes the seed and optionally session data. It is encoded without encryption. |
-| A Base32 seed or `otpauth://` URL | **Import → Manual Seed**. You can generate codes immediately. To add a saved session, choose **⋮ → Refresh Session (Login)** on the imported card. |
+| A `RIOT2FA1-` share code | **Import → Share Code**. Encoded without encryption; may contain only the seed or also Riot session cookies. |
+| A Base32 seed or `otpauth://` URL | **Import → Manual Seed**. Generates codes immediately. To add push & QR later, choose **⋮ → Refresh Session (Login)** on the card. |
 
 ### Backing up or switching PCs
+
+<img align="right" src="screenshots/export-modal.png" width="245" alt="Export Vault modal showing Encrypted Backup passphrase fields and Riot2FA JSON tab" />
 
 Open **Settings → Export…**:
 
 - **Encrypted Backup (`.r2fabak`)** *(recommended)* — Protects your accounts with a passphrase (Argon2id + AES-256-GCM) so you can safely back up to a USB drive or cloud storage and restore on another PC or after reinstalling Windows. Leave **Include Riot sessions** unchecked for cold backups (6-digit codes work immediately after restore), or check it when moving directly to a new PC.
 - **Riot2FA JSON (`accounts.json`)** — Writes unencrypted JSON compatible with `Askin242/RiotGames-Mobile-2FA-Bypass` so you can switch back in bulk. Delete the exported JSON once moved. If you also export `fcm_credentials.json`, quit RiotMobile-2FA-RS before starting Riot2FA.
 
+To share a single account, choose **⋮ → Share Account**. You can toggle **Include saved Riot session (Push & QR)** off to generate a seed-only `RIOT2FA1-` code without live session cookies.
+
+<br clear="right" />
+
 ### Moving from Riot2FA
 
-<img align="right" src="screenshots/import-modal.png" width="245" alt="Import preview with a duplicate, a merge, and a new account" />
+<img align="right" src="screenshots/import-modal.png" width="245" alt="Import modal showing From File tab with Skip, Merge, and Add preview rows" />
 
-1. Open **Import → From File** or use the first-run banner. The app reads `%APPDATA%\Riot2FA\accounts.json` without changing the original files.
-2. Review the preview. **Add** creates an account, **Merge** fills in missing or newer data, and **Skip** leaves the account alone. A **Conflict** means the same Riot account ID has a different seed. The default is to skip it.
-3. To reuse the old push registration, close the old app and select **Migrate push device**. Running both clients with the same registration can disrupt push delivery.
-4. Select **Apply & Encrypt**. Account changes are saved first. If push history or device migration fails, the app reports a warning and keeps the saved accounts.
+1. Open **Import → From File** or use the first-run banner. The app reads `%APPDATA%\Riot2FA\accounts.json` without modifying the original files.
+2. Review the preview. **Add** creates an account, **Merge** fills in missing or newer data, and **Skip** leaves the account alone. A **Conflict** means the same Riot account ID has a different seed and defaults to **Skip**.
+3. To reuse the old push registration, close Riot2FA and select **Migrate push device**. Running both clients with the same registration can disrupt push delivery.
+4. Select **Apply & Encrypt**. Account changes are saved first; if push history or device migration fails, the app reports a warning while keeping the saved accounts.
 
 <br clear="right" />
 
 ## Organize accounts
 
-Clear the search and drag the six-dot handle beside a name onto another card. The bright line shows where the card will land. The app saves the order and uses it in the QR account picker too.
+Clear the search and drag the six-dot handle beside an account name onto another card. The bright cyan line shows where the card will land. The app saves the order and uses it in the QR account picker too.
 
-**Adding an existing account.** Browser enrollment stops if Riot cannot confirm the account ID or that ID is already saved. Use **Refresh Session (Login)** on the existing card. For a manual account without a saved Riot ID, use that same action to link its session. The app cannot identify it by name alone.
+**Adding an existing account.** Browser enrollment stops if Riot cannot confirm the account ID or that ID is already saved. Use **⋮ → Refresh Session (Login)** on the existing card instead. For a manual account without a saved Riot ID, use that same action to link its session. You can click **Cancel login** at any time to abort an in-progress browser sign-in immediately.
 
-Imports compare normalized seeds and Riot account IDs. Repeated seeds are skipped. A seed associated with conflicting IDs cannot be merged. Different seeds for one ID require review, including repeats in a single file. **Replace** changes the saved seed. **Keep both** creates another card.
+Imports compare normalized seeds and Riot account IDs. Repeated seeds are skipped. A seed associated with conflicting IDs cannot be merged. Different seeds for one ID require review, including repeats in a single file. **Replace** updates the saved seed; **Keep both** creates another card.
 
 ## Daily use
 
-- **Search accounts** filters by name. Press `Ctrl+F` to jump to search, press `Enter` to copy the first matching account’s code, click outside the field to keep the filter, or press `Esc` / click **×** to clear it.
-- **Rename** — Use **⋮ → Rename** to edit a card’s display name.
-- **Codes** change every 30 seconds. Click a revealed code again to unpin it. Hiding the window in the tray also clears pins. Copied codes, seeds, and share codes are excluded from Windows Clipboard History (`Win+V`) and auto-cleared after 30 seconds when enabled in **Settings**.
-- **Streamer mode** — Turn on **Settings → Hide window from screen capture** to hide both the main window and push prompts from OBS, Discord, and screen recorders.
-- **Scan QR** scans a Riot sign-in code displayed on your screen. Choose an account after scanning, or start from a card’s QR button to select the account first. Review the request before confirming.
-- **Push prompts** appear even when the main window is hidden, with a live expiry countdown and `Esc` to dismiss. Check the account, time, and location. Choose **Refuse** for an unexpected request, or review this session’s handled prompts under **Settings → Activity**.
-- **Tray window** stays above the system tray. Press `Esc` (with no open dialog or search filter) or click another app to hide it, then choose **Show** from the tray menu to reopen it. Switching away to copy a share code keeps your import in progress.
-- **Minimize** sends the app to the taskbar. **Close** hides it in the tray and closes the import dialog. If the tray icon cannot be created, the window stays open when you switch apps and **Close** exits it.
+- **Search & keyboard shortcuts** — Press `Ctrl+F` to jump to **Search accounts**, `Enter` to copy the top matching account’s code, or `Esc` / **×** to clear the filter. Text fields support click-and-drag highlighting, double-click select-all, `Ctrl+A`, and `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) undo/redo.
+- **Rename** — Use **⋮ → Rename** to edit a card’s display name (`Riot Name#TAG`).
+- **Codes & clipboard privacy** — Codes rotate every 30 seconds. Click a revealed code again (or hide the window) to mask it. Copied codes, seeds, and share codes are excluded from Windows Clipboard History (`Win+V`) and Cloud Clipboard, and auto-cleared after 30 seconds if unchanged (configurable in **Settings**).
+- **Streamer mode** — Turn on **Settings → Hide window from screen capture** to hide the main window and push prompts from OBS, Discord, and screen recorders (note: Windows capture exclusion may pause NVIDIA ShadowPlay while active).
+- **Scan QR** — Captures a Riot sign-in QR code on screen without triggering NVIDIA ShadowPlay DRM pauses. Choose an account after scanning, or click a card’s QR button to select the account first, then confirm the request.
+- **Push prompts** — Appear even while the main window is hidden, with a live 180-second expiry countdown and `Esc` to dismiss. Check the account, time, and location. Choose **Refuse** for an unexpected sign-in, and review this session’s handled prompts under **Settings → Activity**.
+- **Tray window** — Anchors above the Windows system tray. Press `Esc` (with no open modal or search filter) or click another app to hide it, then choose **Show** from the tray menu to reopen it. Switching away to copy a share code keeps an open import in progress.
+- **Minimize & Close** — **Minimize** sends the app to the taskbar. **Close** hides it to the tray and closes open dialogs. If the tray icon cannot be created, auto-hide is disabled and **Close** exits the app.
 
 ## Troubleshooting
 
-<img align="right" src="screenshots/settings-modal.png" width="245" alt="Settings showing startup, vault folder, updates, and push repair controls" />
+<img align="right" src="screenshots/settings-modal.png" width="245" alt="Settings modal showing startup, clipboard auto-clear, streamer mode, and OpenStreetMap privacy toggles" />
 
-**Codes work but push requests never arrive.** Check the [title bar and account label](../README.md#what-the-status-labels-mean) separately. If the title bar says **Push**, try **⋮ → Re-register Push** for one account or **Settings → Re-register all** for several. If the card says **Session expired**, refresh that session first.
+**Codes work but push requests never arrive.** Check the [title bar and account label](../README.md#what-the-status-labels-mean) separately. If the title bar says **Push**, try **⋮ → Re-register Push** for one account or **Settings → Re-register all** for all SSO-capable accounts. If the card says **Session expired**, refresh its session first.
 
-**The app reports a short session.** Codes keep working when the session expires. Use **⋮ → Refresh Session (Login)** and select **Stay signed in** in the browser if appropriate for this PC.
+**The app warns about a short session after login.** Codes keep working when a session expires. Use **⋮ → Refresh Session (Login)** and select **Stay signed in** in the browser if appropriate for this PC.
 
-**Riot rejects a code.** Check that you selected the right account, then try a fresh code just after the countdown resets. If several accounts fail, check the clock on your PC — the app also warns you if it detects a Windows clock skew of 15 seconds or more.
+**Riot rejects a code.** Check that you selected the right account, then try a fresh code just after the countdown resets. If several accounts fail, check your Windows clock — the main window also warns if it detects a clock skew of 15 seconds or more against live Google/Riot servers.
 
-**The app no longer starts with Windows after a move.** Open **Settings**: if the startup entry points to an old location, click **Fix path** to update it to the running executable.
+**The app no longer starts with Windows after a move.** Open **Settings**: if the startup entry points to an old executable path, click **Fix path** to update it.
 
 **Using a different Chromium browser.** Open **Settings → Sign-in Browser → Browse…** to choose Chrome, Edge, Brave, Vivaldi, or another Chromium-based browser executable.
 
-**The vault won’t open.** Check the Windows profile and file permissions. Keep the existing `accounts.dat` file. The app exits if it cannot read the vault. If only the settings file is unreadable, the app uses defaults for that session.
+**The vault won’t open.** Check your Windows profile and file permissions. Keep the existing `accounts.dat` file — the app refuses to overwrite an unreadable vault. If only `settings.json` is unreadable, the app uses defaults for that session.
 
 <br clear="right" />
 
 ### Updates
 
-The app checks GitHub Releases at startup. You can also select **Settings → Check for updates**. Choose **Update now** to start the download. Closing the update dialog before launch cancels it.
+The app checks GitHub Releases automatically at startup, or on demand via **Settings → SOFTWARE UPDATES → Check for updates**. Choose **Update now** to start the download; closing the update dialog before launch cancels it.
 
-Installed copies automatically download `RiotMobile-2FA-RS-setup.exe` and run a silent upgrade; portable copies download `RiotMobile-2FA-RS-portable.exe` and swap the running binary in place. Every download is verified against its published `.sha256` checksum over HTTPS on GitHub before installing. If the checksum is missing, unreadable, or does not match, the update is aborted.
+Installed copies automatically download `RiotMobile-2FA-RS-setup.exe` and run a silent upgrade (closing the running tray copy cleanly and relaunching); portable copies download `RiotMobile-2FA-RS-portable.exe` and swap the running binary in place. Every download enforces HTTPS on GitHub Releases and verifies the published `.sha256` checksum before installing.
 
 ### Reporting a problem
 
-Choose **Quit** in the tray menu. From the executable’s folder (for example `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` if installed, or wherever you saved the portable build), run `.\RiotMobile-2FA-RS.exe --debug` (or `.\RiotMobile-2FA-RS-portable.exe --debug`) in PowerShell. You can also set `$env:RIOT2FA_DEBUG = "1"` before launch. Choose **Open debug log** from the tray menu and review the log for personal information before sharing it.
+Choose **Quit** in the tray menu. From the executable’s folder (`%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` if installed, or your portable folder), run `.\RiotMobile-2FA-RS.exe --debug` (or `.\RiotMobile-2FA-RS-portable.exe --debug`) in PowerShell, or set `$env:RIOT2FA_DEBUG = "1"` before launch. Choose **Open debug log** from the tray menu and review it for personal data before sharing.
 
-Include the app version, Windows version, steps to reproduce, and what you expected in the [issue report](https://github.com/Regan/RiotMobile-2FA-RS/issues). For a tray issue, mention whether it happens after Windows sign-in, a normal launch, or both. Remove account names, codes, QR images, and credentials from any attachments.
+Use the [bug report form](https://github.com/Regan/RiotMobile-2FA-RS/issues/new/choose) and include your installation type (Installer or Portable), app version, Windows version, and steps to reproduce. Remove account names, codes, QR images, and credentials from any attachments.
 
 ## Privacy and storage
 
-The app stores its files in `%APPDATA%\RiotMobile-2FA-RS\`. The Windows Data Protection API (DPAPI) protects the two vault files for the current Windows user.
+All user data lives in `%APPDATA%\RiotMobile-2FA-RS\`. The Windows Data Protection API (DPAPI, current-user scope) protects both credential vaults. See [SECURITY.md](../SECURITY.md) for the full threat model and vulnerability disclosure policy.
 
 | File | Contents | Storage |
 | --- | --- | --- |
-| `accounts.dat` | Account names, seeds, Riot IDs, and saved sessions | DPAPI |
-| `fcm_credentials.dat` | Push registration and device keys | DPAPI |
+| `accounts.dat` | Account names, seeds, Riot IDs, and saved sessions | Windows DPAPI |
+| `fcm_credentials.dat` | Push registration and device keys | Windows DPAPI |
 | `fcm_persistent_ids.json` | Up to 256 recent push message IDs | Plain JSON |
-| `settings.json` | Preferences and optional browser path | Plain JSON |
-| `debug.log` | Opt-in, rotating diagnostics | Plain text |
+| `settings.json` | Preferences and optional custom browser path | Plain JSON |
+| `debug.log` | Opt-in, rotating redacted diagnostics | Plain text |
 
-The app generates codes locally. Sign-in, push delivery, and update checks use Riot, Google, and GitHub services. When a push or QR request includes coordinates, the app sends them to OpenStreetMap’s Nominatim service to display a place name unless you turn off **Settings → Look up login city via OpenStreetMap**.
+The app generates 6-digit codes locally. Sign-in, push delivery, and update checks communicate over TLS with Riot, Google, and GitHub. When a push or QR request includes coordinates, the app looks up the city via OpenStreetMap’s Nominatim service unless you turn off **Settings → Look up login city via OpenStreetMap**.
 
-The browser sign-in flow opens a temporary profile. After you sign in, the app reads Riot session cookies from that profile and saves the session with the account. A share code can carry those credentials outside the encrypted vault.
+Browser sign-in launches a temporary isolated browser profile cleaned up automatically via a Windows Job Object (with stale profile cleanup on startup). After sign-in, Riot session cookies are saved inside the DPAPI vault.
