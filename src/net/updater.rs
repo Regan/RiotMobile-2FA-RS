@@ -11,8 +11,13 @@ use futures_util::StreamExt;
 use semver::Version;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use url::Url;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use crate::version::{GITHUB_REPO, VERSION};
+
+const WAIT_PID_FLAG: &str = "--wait-pid";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -130,11 +135,41 @@ pub fn check_cancelled(flag: &AtomicBool) -> Result<(), Cancelled> {
     }
 }
 
-/// Downloads an update asset with progress reporting, cancellation, and optional SHA-256 verification.
+/// Validates that an update download URL uses HTTPS and points to GitHub's release hosts.
+pub fn validate_download_url(raw: &str) -> Result<()> {
+    let parsed = Url::parse(raw).context("invalid update download URL")?;
+    if parsed.scheme() != "https" {
+        return Err(anyhow!("update download URL must use HTTPS"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("update download URL missing host"))?
+        .to_ascii_lowercase();
+    let allowed = host == "github.com"
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err(anyhow!("unexpected update download host: {host}"));
+    }
+    Ok(())
+}
+
+/// Downloads an update asset with progress reporting, cancellation, HTTPS host validation,
+/// and mandatory SHA-256 verification.
 pub async fn download_update(
     info: &UpdateInfo,
     target_exe: &Path,
     cancelled: Arc<AtomicBool>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    download_update_inner(info, target_exe, cancelled, true, on_progress).await
+}
+
+async fn download_update_inner(
+    info: &UpdateInfo,
+    target_exe: &Path,
+    cancelled: Arc<AtomicBool>,
+    validate_hosts: bool,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
     check_cancelled(&cancelled)?;
@@ -142,25 +177,38 @@ pub async fn download_update(
         .asset_url
         .as_deref()
         .ok_or_else(|| anyhow!("release contains no downloadable Windows executable"))?;
+    let sha_url = info.sha256_url.as_deref().ok_or_else(|| {
+        anyhow!("release is missing a published SHA-256 checksum; download aborted")
+    })?;
+    if validate_hosts {
+        validate_download_url(asset_url)?;
+        validate_download_url(sha_url)?;
+    }
+
     let is_installer = info
         .asset_name
         .as_deref()
         .is_some_and(|n| n.to_ascii_lowercase().ends_with("-setup.exe"));
 
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
-        .user_agent("RiotMobile-2FA-RS-Updater")
-        .build()?;
+        .user_agent("RiotMobile-2FA-RS-Updater");
+    if validate_hosts {
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("refusing non-HTTPS update redirect")
+            } else {
+                attempt.follow()
+            }
+        }));
+    }
+    let client = builder.build()?;
 
-    let expected_sha256 = if let Some(sha_url) = info.sha256_url.as_deref() {
-        Some(
-            fetch_expected_sha256(&client, sha_url)
-                .await
-                .context("could not verify the published checksum")?,
-        )
-    } else {
-        None
-    };
+    let expected_sha256 = fetch_expected_sha256(&client, sha_url)
+        .await
+        .context("could not verify the published checksum")?;
 
     let dest_path = if is_installer {
         let dir = std::env::temp_dir().join(format!(
@@ -199,13 +247,11 @@ pub async fn download_update(
             return Err(anyhow!("Download incomplete ({done} of {total} bytes)"));
         }
 
-        if let Some(expected) = expected_sha256 {
-            let actual = data_encoding::HEXLOWER.encode(&hasher.finalize());
-            if actual != expected {
-                return Err(anyhow!(
-                    "SHA-256 verification failed (expected {expected}, got {actual})"
-                ));
-            }
+        let actual = data_encoding::HEXLOWER.encode(&hasher.finalize());
+        if actual != expected_sha256 {
+            return Err(anyhow!(
+                "SHA-256 verification failed (expected {expected_sha256}, got {actual})"
+            ));
         }
         check_cancelled(&cancelled)?;
         Ok(dest_path.clone())
@@ -249,11 +295,39 @@ async fn fetch_expected_sha256(client: &reqwest::Client, url: &str) -> Result<St
     }
 }
 
-/// Launches the downloaded installer or performs a silent portable `.exe` swap & relaunch.
-pub fn launch_swap(new_path: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Atomically swaps `current_exe` with `new_path` using Windows' ability to rename a
+/// running executable: moves `current_exe -> <current_exe>.<id>.old`, then moves
+/// `new_path -> current_exe`, rolling back automatically if the second move fails.
+/// Returns the backup `.old` path on success.
+fn swap_executable(current_exe: &Path, new_path: &Path) -> Result<PathBuf> {
+    let mut backup_os = current_exe.as_os_str().to_os_string();
+    backup_os.push(format!(".{}.old", uuid::Uuid::new_v4().simple()));
+    let backup_path = PathBuf::from(backup_os);
 
+    fs::rename(current_exe, &backup_path).with_context(|| {
+        format!(
+            "failed to stage current executable aside to {}",
+            backup_path.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(new_path, current_exe) {
+        let _ = fs::rename(&backup_path, current_exe);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to move updated executable into {}",
+                current_exe.display()
+            )
+        });
+    }
+
+    Ok(backup_path)
+}
+
+/// Launches the downloaded installer or performs a native Windows rename-swap & relaunch
+/// (no `.bat` script or `cmd.exe`), passing `--wait-pid` so the new instance waits cleanly
+/// for the old process to release its single-instance mutex and `.old` file lock.
+pub fn launch_swap(new_path: &Path) -> Result<()> {
     let name_lower = new_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -268,33 +342,78 @@ pub fn launch_swap(new_path: &Path) -> Result<()> {
     }
 
     let current_exe = std::env::current_exe().context("cannot determine current executable")?;
-    let mut bat_os = current_exe.as_os_str().to_os_string();
-    bat_os.push(".update.bat");
-    let bat_path = PathBuf::from(bat_os);
+    let backup_path = swap_executable(&current_exe, new_path)?;
 
-    let target = current_exe.display();
-    let src = new_path.display();
-    let script = format!(
-        "@echo off\r\n\
-        :waitdel\r\n\
-        ping 127.0.0.1 -n 2 >nul\r\n\
-        del \"{target}\" >nul 2>&1\r\n\
-        if exist \"{target}\" goto waitdel\r\n\
-        :domove\r\n\
-        move /y \"{src}\" \"{target}\" >nul 2>&1\r\n\
-        if not exist \"{target}\" ( ping 127.0.0.1 -n 2 >nul & goto domove )\r\n\
-        start \"\" \"{target}\"\r\n\
-        del \"%~f0\"\r\n"
-    );
-    fs::write(&bat_path, script)?;
-
-    Command::new("cmd")
-        .args(["/c", &bat_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
+    let pid_arg = std::process::id().to_string();
+    if let Err(err) = Command::new(&current_exe)
+        .args([WAIT_PID_FLAG, &pid_arg])
         .spawn()
-        .context("failed to launch update swap script")?;
+    {
+        // Roll back the swap if the new executable cannot be spawned.
+        let _ = fs::rename(&current_exe, new_path);
+        let _ = fs::rename(&backup_path, &current_exe);
+        return Err(err).context("failed to launch updated executable");
+    }
 
     Ok(())
+}
+
+/// If started with `--wait-pid <pid>` after a self-update, waits up to 10 seconds for the
+/// previous process to exit before acquiring the single-instance lock or cleaning `.old` files.
+pub fn wait_for_parent_exit_from_args() {
+    let mut args = std::env::args().skip(1);
+    let mut wait_pid = None;
+    while let Some(arg) = args.next() {
+        if arg == WAIT_PID_FLAG
+            && let Some(raw) = args.next()
+            && let Ok(pid) = raw.parse::<u32>()
+            && pid != 0
+            && pid != std::process::id()
+        {
+            wait_pid = Some(pid);
+            break;
+        }
+    }
+    let Some(pid) = wait_pid else {
+        return;
+    };
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+            && !handle.is_invalid()
+        {
+            let _ = WaitForSingleObject(handle, 10_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+/// Removes leftover `<exe>.*.old` backups and legacy `.update.bat` scripts next to the running binary.
+pub fn cleanup_old_binaries() {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_binaries_near(&exe);
+    }
+}
+
+fn cleanup_old_binaries_near(exe_path: &Path) {
+    let (Some(parent), Some(exe_name)) = (
+        exe_path.parent(),
+        exe_path.file_name().and_then(|s| s.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{exe_name}.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with(&prefix) && (name.ends_with(".old") || name.ends_with(".update.bat")) {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,10 +454,11 @@ mod tests {
             sha256_url: Some(url),
         };
         let dir = TempDir::new().unwrap();
-        let err = download_update(
+        let err = download_update_inner(
             &info,
             &dir.path().join("app.exe"),
             Arc::new(AtomicBool::new(false)),
+            false,
             |_, _| panic!("must not download"),
         )
         .await
@@ -346,6 +466,72 @@ mod tests {
         assert!(err.to_string().contains("published checksum"));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_checksum_and_untrusted_urls_are_rejected() {
+        assert!(validate_download_url(
+            "https://github.com/Regan/RiotMobile-2FA-RS/releases/download/v1.0.0/RiotMobile-2FA-RS.exe"
+        )
+        .is_ok());
+        assert!(
+            validate_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/123"
+            )
+            .is_ok()
+        );
+        assert!(validate_download_url("http://github.com/Regan/repo/app.exe").is_err());
+        assert!(validate_download_url("https://evil.example.com/app.exe").is_err());
+
+        let info = UpdateInfo {
+            tag: "v1.0.0".into(),
+            version: "1.0.0".into(),
+            url: "https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0".into(),
+            notes: String::new(),
+            asset_name: Some("RiotMobile-2FA-RS.exe".into()),
+            asset_url: Some(
+                "https://github.com/Regan/RiotMobile-2FA-RS/releases/download/v1.0.0/RiotMobile-2FA-RS.exe"
+                    .into(),
+            ),
+            sha256_url: None,
+        };
+        let dir = TempDir::new().unwrap();
+        let err = download_update(
+            &info,
+            &dir.path().join("app.exe"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _| panic!("must not download without checksum"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 checksum"));
+    }
+
+    #[test]
+    fn native_swap_moves_rolls_back_and_cleans_old_files() {
+        let dir = TempDir::new().unwrap();
+        let exe = dir.path().join("RiotMobile-2FA-RS.exe");
+        let staged = dir.path().join("RiotMobile-2FA-RS.exe.abc.new");
+        fs::write(&exe, b"v1-binary").unwrap();
+        fs::write(&staged, b"v2-binary").unwrap();
+
+        let backup = swap_executable(&exe, &staged).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"v2-binary");
+        assert_eq!(fs::read(&backup).unwrap(), b"v1-binary");
+        assert!(!staged.exists());
+
+        // Cleanup removes .old and legacy .update.bat siblings, keeping the live exe.
+        let legacy_bat = dir.path().join("RiotMobile-2FA-RS.exe.update.bat");
+        fs::write(&legacy_bat, b"@echo off").unwrap();
+        cleanup_old_binaries_near(&exe);
+        assert!(exe.exists());
+        assert!(!backup.exists());
+        assert!(!legacy_bat.exists());
+
+        // Rollback preserves the live executable if the new staged binary is missing.
+        let missing = dir.path().join("missing.new");
+        assert!(swap_executable(&exe, &missing).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"v2-binary");
     }
 
     #[tokio::test]
@@ -402,12 +588,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let exe = dir.path().join("RiotMobile-2FA-RS.exe");
         let mut last_done = 0u64;
-        let downloaded =
-            download_update(&info, &exe, Arc::new(AtomicBool::new(false)), |done, _| {
-                last_done = done
-            })
-            .await
-            .unwrap();
+        let downloaded = download_update_inner(
+            &info,
+            &exe,
+            Arc::new(AtomicBool::new(false)),
+            false,
+            |done, _| last_done = done,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(fs::read(&downloaded).unwrap(), payload);
         assert_eq!(last_done, payload.len() as u64);

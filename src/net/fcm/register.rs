@@ -66,7 +66,25 @@ fn build_firebase_http_client() -> Result<reqwest::Client> {
         .context("failed to build Firebase HTTP client")
 }
 
+#[derive(Debug)]
+enum CheckinFailure {
+    /// Stored GCM credentials were permanently rejected (e.g. HTTP 401/403).
+    Rejected(anyhow::Error),
+    /// Transient transport, timeout, or server error — preserve stored credentials and retry later.
+    Transient(anyhow::Error),
+}
+
+impl CheckinFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            CheckinFailure::Rejected(e) | CheckinFailure::Transient(e) => e,
+        }
+    }
+}
+
 /// Checks in existing credentials with Google GCM, or performs a full GCM + FCM registration.
+/// Never replaces stored credentials on transient network/5xx errors; only mints a fresh device
+/// when no credentials exist or Google explicitly rejects the stored ones.
 /// Returns `(credentials, did_register_new)`.
 pub async fn checkin_or_register(
     existing: Option<FcmCredentials>,
@@ -80,14 +98,21 @@ pub async fn checkin_or_register(
             creds.gcm.security_token.parse::<u64>(),
         )
     {
-        if gcm_check_in(&gcm_client, Some(android_id), Some(sec_token))
-            .await
-            .is_ok()
-        {
-            tracing::debug!("FCM checkin succeeded with stored credentials");
-            return Ok((creds, false));
+        match gcm_check_in(&gcm_client, Some(android_id), Some(sec_token)).await {
+            Ok(_) => {
+                tracing::debug!("FCM checkin succeeded with stored credentials");
+                return Ok((creds, false));
+            }
+            Err(CheckinFailure::Transient(err)) => {
+                tracing::warn!(
+                    "FCM checkin hit a transient network/server error; keeping stored device credentials"
+                );
+                return Err(err);
+            }
+            Err(CheckinFailure::Rejected(_)) => {
+                tracing::warn!("Stored FCM credentials were rejected; registering fresh device");
+            }
         }
-        tracing::warn!("Stored FCM credentials checkin failed; registering fresh device");
     }
 
     let fresh = register_fresh(&gcm_client, &firebase_client).await?;
@@ -99,7 +124,9 @@ async fn register_fresh(
     firebase_client: &reqwest::Client,
 ) -> Result<FcmCredentials> {
     let keys = generate_keys()?;
-    let (android_id, security_token) = gcm_check_in(gcm_client, None, None).await?;
+    let (android_id, security_token) = gcm_check_in(gcm_client, None, None)
+        .await
+        .map_err(CheckinFailure::into_error)?;
     let gcm = gcm_register(gcm_client, android_id, security_token).await?;
     let installation = fcm_install(firebase_client).await?;
     let registration = fcm_register(firebase_client, &gcm, &installation, &keys).await?;
@@ -163,52 +190,67 @@ async fn gcm_check_in(
     client: &reqwest::Client,
     android_id: Option<i64>,
     security_token: Option<u64>,
-) -> Result<(u64, u64)> {
-    let mut payload = build_checkin_payload(android_id, security_token);
+) -> std::result::Result<(u64, u64), CheckinFailure> {
+    gcm_check_in_at(client, GCM_CHECKIN_URL, android_id, security_token).await
+}
+
+async fn gcm_check_in_at(
+    client: &reqwest::Client,
+    checkin_url: &str,
+    android_id: Option<i64>,
+    security_token: Option<u64>,
+) -> std::result::Result<(u64, u64), CheckinFailure> {
+    let payload = build_checkin_payload(android_id, security_token);
     let mut last_err = anyhow!("GCM checkin did not execute");
 
     for attempt in 1..=3 {
         match client
-            .post(GCM_CHECKIN_URL)
+            .post(checkin_url)
             .header(CONTENT_TYPE, "application/x-protobuf")
             .body(payload.clone())
             .send()
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await?;
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| CheckinFailure::Transient(e.into()))?;
                 let decoded = AndroidCheckinResponse::decode(bytes)
-                    .context("failed to decode AndroidCheckinResponse protobuf")?;
+                    .context("failed to decode AndroidCheckinResponse protobuf")
+                    .map_err(CheckinFailure::Transient)?;
                 if let Some(ms) = decoded.time_msec {
                     record_server_unix_ms(ms);
                 }
-                let aid = decoded
-                    .android_id
-                    .ok_or_else(|| anyhow!("checkin response missing android_id"))?;
-                let st = decoded
-                    .security_token
-                    .ok_or_else(|| anyhow!("checkin response missing security_token"))?;
+                let aid = decoded.android_id.ok_or_else(|| {
+                    CheckinFailure::Transient(anyhow!("checkin response missing android_id"))
+                })?;
+                let st = decoded.security_token.ok_or_else(|| {
+                    CheckinFailure::Transient(anyhow!("checkin response missing security_token"))
+                })?;
                 return Ok((aid, st));
             }
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().await.unwrap_or_default();
-                last_err = anyhow!("GCM checkin HTTP {status}: {text}");
-                // If checking in with existing id failed, fall back to fresh checkin on retry
-                if android_id.is_some() {
-                    return Err(last_err);
+                let err = anyhow!("GCM checkin HTTP {status}: {text}");
+                // Only treat explicit credential rejection (401/403) as permanent.
+                if android_id.is_some() && matches!(status.as_u16(), 401 | 403) {
+                    return Err(CheckinFailure::Rejected(err));
                 }
-                payload = build_checkin_payload(None, None);
+                last_err = err;
             }
             Err(e) => {
                 last_err = e.into();
             }
         }
         tracing::warn!("GCM checkin attempt {attempt}/3 failed");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
-    Err(last_err)
+    Err(CheckinFailure::Transient(last_err))
 }
 
 async fn gcm_register(
@@ -377,4 +419,52 @@ async fn fcm_register(
     }
 
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn checkin_distinguishes_transient_503_from_permanent_401() {
+        let client = build_gcm_http_client().unwrap();
+
+        // 401 -> permanent Rejected (fails immediately without 3 retries).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_401 = format!("http://{}/checkin", listener.local_addr().unwrap());
+        let srv_401 = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndeny",
+            )
+            .await
+            .unwrap();
+        });
+        let res = gcm_check_in_at(&client, &url_401, Some(123), Some(456)).await;
+        assert!(matches!(res, Err(CheckinFailure::Rejected(_))));
+        srv_401.await.unwrap();
+
+        // 503 -> Transient (must NOT wipe stored FCM credentials).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_503 = format!("http://{}/checkin", listener.local_addr().unwrap());
+        let srv_503 = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let res = gcm_check_in_at(&client, &url_503, Some(123), Some(456)).await;
+        assert!(matches!(res, Err(CheckinFailure::Transient(_))));
+        srv_503.await.unwrap();
+    }
 }

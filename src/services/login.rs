@@ -74,14 +74,11 @@ pub(crate) async fn login(
     browser: Option<String>,
     target: Option<Snapshot>,
     saved: HashSet<String>,
+    cancelled: Arc<AtomicBool>,
 ) -> Result<LoginResult, LoginError> {
-    let session = capture_riot_login(
-        browser.as_deref(),
-        Arc::new(AtomicBool::new(false)),
-        Duration::from_secs(600),
-    )
-    .await?
-    .ok_or(LoginError::Cancelled)?;
+    let session = capture_riot_login(browser.as_deref(), cancelled, Duration::from_secs(600))
+        .await?
+        .ok_or(LoginError::Cancelled)?;
     if session.cookies.is_empty() {
         return Err(LoginError::MissingSession);
     }
@@ -131,9 +128,13 @@ pub(crate) async fn login(
     // Never fall back to the previous browser session.
     account.access_token = None;
     let token = access_token(&api, &mut account).await.map(|t| t.to_owned());
-    let verification_failed = match &token {
-        Ok(token) if key.is_none() => api.verify_mfa(token, &account.seed).await.is_err(),
-        _ => false,
+    let verification_failed = if key.is_none() {
+        match &token {
+            Ok(token) => api.verify_mfa(token, &account.seed).await.is_err(),
+            Err(_) => true,
+        }
+    } else {
+        false
     };
     let push = match (&account.puuid, token) {
         (None, _) => Err(PushError::MissingId),

@@ -103,6 +103,7 @@ pub struct MainWindow {
     tray_window: TrayWindow,
     window_visible: Arc<AtomicBool>,
     login_busy: bool,
+    login_cancel: Option<Arc<AtomicBool>>,
     qr_busy: bool,
     file_dialog_busy: bool,
     active_prompt_suuids: HashSet<String>,
@@ -309,6 +310,7 @@ impl MainWindow {
             tray_window: TrayWindow::new(!window_visible.load(Ordering::Relaxed)),
             window_visible,
             login_busy: false,
+            login_cancel: None,
             qr_busy: false,
             file_dialog_busy: false,
             active_prompt_suuids: HashSet::new(),
@@ -436,28 +438,46 @@ impl MainWindow {
                 }
             }
             AppCommand::QuitApp => {
+                if let Some(cancel) = &self.login_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 self.fcm.stop();
                 cx.quit();
             }
         }
     }
 
-    fn handle_fcm_event(&mut self, evt: FcmEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_fcm_event(&mut self, evt: FcmEvent, window: &mut Window, cx: &mut Context<Self>) {
         match evt {
             FcmEvent::StatusChanged(st) => {
                 self.fcm_status = st;
                 cx.notify();
+            }
+            FcmEvent::DeviceTokenChanged => {
+                self.auto_repair_push_accounts(window, cx);
             }
             FcmEvent::PushReceived(push) => {
                 let Some(puuid) = push.puuid.as_deref() else {
                     tracing::warn!("Incoming push missing puuid — dropped");
                     return;
                 };
-                let Some(account) = self
+                let matches: Vec<&Account> = self
                     .accounts
                     .iter()
-                    .find(|a| a.riot_id_key() == Some(puuid))
-                    .cloned()
+                    .filter(|a| a.riot_id_key() == Some(puuid))
+                    .collect();
+                if matches.len() > 1 {
+                    tracing::debug!(
+                        "Incoming push matched {} stored accounts with the same Riot ID; preferring active session",
+                        matches.len()
+                    );
+                }
+                let Some(account) = matches
+                    .iter()
+                    .find(|a| a.has_sso() && !a.is_sso_known_expired())
+                    .or_else(|| matches.iter().find(|a| a.has_sso()))
+                    .or_else(|| matches.first())
+                    .map(|a| (*a).clone())
                 else {
                     tracing::warn!("Incoming push matched no stored account");
                     return;

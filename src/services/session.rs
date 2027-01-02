@@ -6,12 +6,20 @@ use crate::core::models::Account;
 use crate::net::riot_api::{RiotApiClient, is_valid_jwt};
 
 pub(crate) trait SessionApi {
-    async fn mint(&self, cookies: &mut HashMap<String, String>) -> Result<Option<String>>;
+    async fn mint(
+        &self,
+        cookies: &mut HashMap<String, String>,
+        sso_expires: &mut Option<i64>,
+    ) -> Result<Option<String>>;
 }
 
 impl SessionApi for RiotApiClient {
-    async fn mint(&self, cookies: &mut HashMap<String, String>) -> Result<Option<String>> {
-        self.mint_access_token(cookies).await
+    async fn mint(
+        &self,
+        cookies: &mut HashMap<String, String>,
+        sso_expires: &mut Option<i64>,
+    ) -> Result<Option<String>> {
+        self.mint_access_token(cookies, sso_expires).await
     }
 }
 
@@ -33,9 +41,11 @@ pub(crate) async fn access_token<'a>(
     if account.has_sso()
         && let Some(mut cookies) = account.sso.clone()
     {
-        match api.mint(&mut cookies).await {
+        let mut expires = account.sso_expires;
+        match api.mint(&mut cookies, &mut expires).await {
             Ok(Some(fresh)) => {
                 account.sso = Some(cookies);
+                account.sso_expires = expires;
                 return Ok(account.access_token.insert(fresh));
             }
             Ok(None) => {}
@@ -57,8 +67,13 @@ mod tests {
     use super::*;
     struct Offline;
     impl SessionApi for Offline {
-        async fn mint(&self, cookies: &mut HashMap<String, String>) -> Result<Option<String>> {
+        async fn mint(
+            &self,
+            cookies: &mut HashMap<String, String>,
+            sso_expires: &mut Option<i64>,
+        ) -> Result<Option<String>> {
             cookies.clear();
+            *sso_expires = None;
             anyhow::bail!("offline")
         }
     }

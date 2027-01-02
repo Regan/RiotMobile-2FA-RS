@@ -25,6 +25,8 @@ pub enum FcmStatus {
 pub enum FcmEvent {
     StatusChanged(FcmStatus),
     PushReceived(Box<MfaPushPayload>),
+    /// Emitted when a newly registered FCM device token replaces or initializes device credentials.
+    DeviceTokenChanged,
 }
 
 /// Handle to the background pure-Rust FCM/MCS supervisor running on Tokio.
@@ -168,6 +170,9 @@ async fn supervisor_loop(
                     let token = creds.fcm_token().to_string();
                     tracing::debug!("FCM token ready: {}", mask(&token));
                     let _ = token_tx.send(Some(token));
+                    if newly_registered {
+                        let _ = event_tx.send(FcmEvent::DeviceTokenChanged).await;
+                    }
                     creds_opt = Some(creds);
                     break;
                 }

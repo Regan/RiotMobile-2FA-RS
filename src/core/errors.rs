@@ -3,6 +3,20 @@ use std::fmt;
 use thiserror::Error;
 
 const MAX_BODY_CHARS: usize = 20_000;
+const SENSITIVE_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "csrf-token",
+    "x-csrf-token",
+];
+
+fn is_sensitive_header(name: &str) -> bool {
+    SENSITIVE_HEADERS
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
 
 /// Rich API error carrying full HTTP context for the expandable error dialog.
 #[derive(Debug, Clone, Error)]
@@ -41,10 +55,13 @@ impl ApiError {
         let hdrs = headers
             .iter()
             .map(|(k, v)| {
-                (
-                    k.as_str().to_string(),
-                    v.to_str().unwrap_or("<binary>").to_string(),
-                )
+                let key = k.as_str().to_string();
+                let val = if is_sensitive_header(&key) {
+                    "[REDACTED]".to_string()
+                } else {
+                    v.to_str().unwrap_or("<binary>").to_string()
+                };
+                (key, val)
             })
             .collect();
         let formatted_body = format_body(body_text);
@@ -107,4 +124,40 @@ pub fn describe_error(err: &anyhow::Error) -> String {
     let mut out = String::new();
     let _ = fmt::write(&mut out, format_args!("{err:?}"));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn api_error_redacts_sensitive_response_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "set-cookie",
+            HeaderValue::from_static("ssid=super-secret-cookie; HttpOnly"),
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer secret-jwt"),
+        );
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+        let err = ApiError::from_response(
+            "Request failed",
+            "POST",
+            "https://example.invalid/test",
+            StatusCode::UNAUTHORIZED,
+            &headers,
+            r#"{"error":"unauthorized"}"#,
+        );
+        let dump = err.describe();
+        assert!(!dump.contains("super-secret-cookie"));
+        assert!(!dump.contains("secret-jwt"));
+        assert!(dump.contains("set-cookie: [REDACTED]"));
+        assert!(dump.contains("authorization: [REDACTED]"));
+        assert!(dump.contains("content-type: application/json"));
+    }
 }

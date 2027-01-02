@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{Context, Window};
 
 use super::{AccountKey, ActiveModal, MainWindow};
@@ -6,7 +9,18 @@ use crate::services::login::{LoginError, LoginResult, login};
 
 impl MainWindow {
     pub(super) fn start_add_via_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.login_busy {
+            self.cancel_login(cx);
+            return;
+        }
         self.start_login(None, window, cx);
+    }
+
+    pub(super) fn cancel_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.login_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.show_toast("Cancelling browser sign-in…", cx);
+        }
     }
 
     pub(super) fn refresh_session_via_login(
@@ -30,7 +44,9 @@ impl MainWindow {
         if self.login_busy {
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
         self.login_busy = true;
+        self.login_cancel = Some(cancel.clone());
         self.menu_account = None;
         let name = target.as_ref().map_or("Riot", |t| t.account.name.as_str());
         self.show_toast(
@@ -46,11 +62,13 @@ impl MainWindow {
                 .iter()
                 .filter_map(|a| a.riot_id_key().map(str::to_owned))
                 .collect(),
+            cancel,
         ));
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.login_busy = false;
+                view.login_cancel = None;
                 match outcome {
                     Ok(Ok(result)) => view.finish_login(result, cx),
                     Ok(Err(LoginError::Cancelled)) => {}

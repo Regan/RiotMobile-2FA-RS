@@ -211,27 +211,49 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .id("btn-add-account")
-                            .tooltip(tooltip("Sign in to Riot in your browser to add an account"))
+                            .tooltip(tooltip(if self.login_busy {
+                                "Cancel the in-progress browser sign-in"
+                            } else {
+                                "Sign in to Riot in your browser to add an account"
+                            }))
                             .h(px(32.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(theme::btn_primary_bg())
+                            .bg(if self.login_busy {
+                                theme::danger_bg()
+                            } else {
+                                theme::btn_primary_bg()
+                            })
                             .border_1()
-                            .border_color(theme::btn_primary_border())
+                            .border_color(if self.login_busy {
+                                theme::danger_border()
+                            } else {
+                                theme::btn_primary_border()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme::btn_primary_text())
+                            .text_color(if self.login_busy {
+                                theme::danger()
+                            } else {
+                                theme::btn_primary_text()
+                            })
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::btn_primary_hover()))
+                            .hover(|s| {
+                                if self.login_busy {
+                                    s.border_color(theme::danger())
+                                } else {
+                                    s.bg(theme::btn_primary_hover())
+                                }
+                            })
                             .flex_none()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_add_via_login(window, cx);
                             }))
                             .child(if self.login_busy {
-                                "Signing in…"
+                                "Cancel login"
                             } else {
                                 "+ Add"
                             }),

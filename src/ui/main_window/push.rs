@@ -10,6 +10,7 @@ enum Mode {
     Single,
     All,
     Import,
+    AutoRepair,
 }
 
 impl MainWindow {
@@ -64,6 +65,25 @@ impl MainWindow {
         self.start_push_repair(keys, Mode::Import, window, cx);
     }
 
+    pub(super) fn auto_repair_push_accounts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let keys: Vec<AccountKey> = (0..self.accounts.len())
+            .filter(|&i| self.accounts[i].has_sso() || self.accounts[i].access_token.is_some())
+            .map(|i| self.accounts.key(i))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        tracing::info!(
+            "FCM device token changed; auto-re-registering {} SSO account(s)",
+            keys.len()
+        );
+        self.start_push_repair(keys, Mode::AutoRepair, window, cx);
+    }
+
     fn start_push_repair(
         &mut self,
         keys: Vec<AccountKey>,
@@ -113,6 +133,19 @@ impl MainWindow {
                 };
                 match mode {
                     Mode::Import if failures.is_empty() => {}
+                    Mode::AutoRepair if failures.is_empty() => {
+                        if registered > 0 {
+                            view.show_toast("Push device re-registered", cx);
+                        }
+                    }
+                    Mode::AutoRepair => view.warn(
+                        "Push Device Updated",
+                        format!(
+                            "This PC's push registration changed. Re-registered {registered} account(s), but some need attention:\n{}",
+                            failures.join("\n")
+                        ),
+                        cx,
+                    ),
                     Mode::Single if failures.is_empty() => {
                         view.show_toast("Push registration succeeded", cx)
                     }

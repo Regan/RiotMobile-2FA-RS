@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::DateTime;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, USER_AGENT,
 };
@@ -13,8 +14,10 @@ use url::Url;
 use crate::core::auth_totp::{get_code, headers_indicate_cached, record_http_date};
 use crate::core::debug_log::mask;
 use crate::core::errors::ApiError;
+use crate::version::{GITHUB_REPO, VERSION};
 
 pub const SSO_COOKIE_NAMES: &[&str] = &["ssid", "clid", "csid", "tdid", "sub", "ccid", "asid"];
+const JWT_EXPIRY_LEEWAY_SECS: i64 = 60;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 const RSO_AUTH_UA: &str = "RiotGamesApi/26.3.0.0 rso-authenticator (Android;12.31;SKQ1.211019.001 test-keys;) ritoplus/5.3.0";
@@ -229,12 +232,13 @@ impl RiotApiClient {
     }
 
     /// Mints a fresh RSO access token from stored SSO cookies (requires `ssid`).
-    /// Rotates SSO cookies in place on success; caller MUST persist `accounts.dat` immediately!
+    /// Rotates SSO cookies and `sso_expires` in place on success; caller MUST persist `accounts.dat` immediately!
     pub async fn mint_access_token(
         &self,
         sso_cookies: &mut HashMap<String, String>,
+        sso_expires: &mut Option<i64>,
     ) -> Result<Option<String>> {
-        self.mint_access_token_at(RSO_AUTHORIZE_URL, sso_cookies)
+        self.mint_access_token_at(RSO_AUTHORIZE_URL, sso_cookies, sso_expires)
             .await
     }
 
@@ -242,6 +246,7 @@ impl RiotApiClient {
         &self,
         authorize_url: &str,
         sso_cookies: &mut HashMap<String, String>,
+        sso_expires: &mut Option<i64>,
     ) -> Result<Option<String>> {
         if !sso_cookies.get("ssid").is_some_and(|v| !v.is_empty()) {
             return Ok(None);
@@ -290,20 +295,40 @@ impl RiotApiClient {
             return Ok(None);
         }
 
-        // Apply rotated Set-Cookie values for known SSO cookies
+        // Apply rotated Set-Cookie values for known SSO cookies (and refresh ssid expiry).
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let mut rotated = Vec::new();
+        let mut rotated_ssid = false;
+        let mut parsed_ssid_exp = None;
         for val in resp_headers.get_all(reqwest::header::SET_COOKIE) {
-            if let Ok(cookie_str) = val.to_str()
-                && let Some((pair, _)) = cookie_str.split_once(';').or(Some((cookie_str, "")))
-                && let Some((name, value)) = pair.split_once('=')
-            {
-                let name = name.trim();
-                let value = value.trim();
-                if SSO_COOKIE_NAMES.contains(&name) && !value.is_empty() {
-                    sso_cookies.insert(name.to_string(), value.to_string());
-                    rotated.push(name.to_string());
+            if let Ok(cookie_str) = val.to_str() {
+                let (pair, attrs) = cookie_str.split_once(';').unwrap_or((cookie_str, ""));
+                if let Some((name, value)) = pair.split_once('=') {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if SSO_COOKIE_NAMES.contains(&name) && !value.is_empty() {
+                        sso_cookies.insert(name.to_string(), value.to_string());
+                        rotated.push(name.to_string());
+                        if name == "ssid" {
+                            rotated_ssid = true;
+                            if let Some(exp) = parse_set_cookie_expiry(attrs, now_secs) {
+                                parsed_ssid_exp = Some(exp);
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if let Some(exp) = parsed_ssid_exp {
+            *sso_expires = Some(exp);
+        } else if (rotated_ssid || data.pointer("/response/parameters/uri").is_some())
+            && sso_expires.is_some_and(|exp| exp > 0 && exp < now_secs)
+        {
+            // Riot just accepted this SSO session; clear any stale past expiry timestamp.
+            *sso_expires = None;
         }
         if !rotated.is_empty() {
             tracing::debug!("SSO cookies rotated");
@@ -322,14 +347,14 @@ impl RiotApiClient {
         suuid: &str,
         cluster: &str,
     ) -> Result<Value> {
-        let url = format!("{QR_SESSION_INFO_URL}?suuid={suuid}&cluster={cluster}");
         let resp = self
             .http
-            .get(&url)
+            .get(QR_SESSION_INFO_URL)
+            .query(&[("suuid", suuid), ("cluster", cluster)])
             .headers(rso_auth_headers(access_token)?)
             .send()
             .await?;
-        let text = check_response_text("GET", &url, resp).await?;
+        let text = check_response_text("GET", QR_SESSION_INFO_URL, resp).await?;
         let data: Value = serde_json::from_str(&text).context("invalid QR session info JSON")?;
         Ok(data)
     }
@@ -390,6 +415,7 @@ impl RiotApiClient {
 
     /// Resolves `(lat, lon)` to `"City, Country"` via OpenStreetMap Nominatim.
     pub async fn reverse_geocode(&self, lat: &str, lon: &str) -> Option<String> {
+        let user_agent = format!("RiotMobile-2FA-RS/{VERSION} (+https://github.com/{GITHUB_REPO})");
         let resp = self
             .http
             .get("https://nominatim.openstreetmap.org/reverse")
@@ -399,7 +425,7 @@ impl RiotApiClient {
                 ("format", "json"),
                 ("zoom", "10"),
             ])
-            .header(USER_AGENT, "RiotMobile-2FA-RS/0.1")
+            .header(USER_AGENT, user_agent)
             .timeout(Duration::from_secs(6))
             .send()
             .await
@@ -483,11 +509,50 @@ pub fn is_valid_jwt(token: &str) -> bool {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if exp < now {
+        if exp <= now + JWT_EXPIRY_LEEWAY_SECS {
             return false;
         }
     }
     true
+}
+
+/// Parses `Max-Age` (preferred per RFC 6265) or `Expires` from a `Set-Cookie` attribute list.
+fn parse_set_cookie_expiry(attrs: &str, now_secs: i64) -> Option<i64> {
+    let mut expires_ts = None;
+    for part in attrs.split(';') {
+        let Some((raw_k, raw_v)) = part.split_once('=') else {
+            continue;
+        };
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.eq_ignore_ascii_case("max-age")
+            && let Ok(secs) = v.parse::<i64>()
+        {
+            return (secs > 0).then(|| now_secs.saturating_add(secs));
+        }
+        if k.eq_ignore_ascii_case("expires") {
+            let normalized = normalize_cookie_date(v);
+            if let Ok(dt) = DateTime::parse_from_rfc2822(&normalized) {
+                let ts = dt.timestamp();
+                if ts > 0 {
+                    expires_ts = Some(ts);
+                }
+            }
+        }
+    }
+    expires_ts
+}
+
+/// Converts legacy Netscape cookie dates (`Wed, 09-Jun-2030 10:18:14 GMT`) into RFC 2822.
+fn normalize_cookie_date(raw: &str) -> String {
+    let mut parts: Vec<String> = raw.split_whitespace().map(str::to_string).collect();
+    if parts.len() >= 2 && parts[1].contains('-') {
+        let hyphen_parts: Vec<String> = parts[1].split('-').map(str::to_string).collect();
+        if hyphen_parts.len() == 3 {
+            parts.splice(1..=1, hyphen_parts);
+        }
+    }
+    parts.join(" ")
 }
 
 /// Extracts `(suuid, cluster)` from a scanned Riot QR string (either URL or `suuid:cluster`).
@@ -631,31 +696,59 @@ mod tests {
         assert_eq!(parse_qr_login("random text"), None);
     }
 
+    #[test]
+    fn jwt_leeway_and_cookie_expiry_parsing() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let make_jwt = |exp: i64| {
+            let payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+            format!("hdr.{payload}.sig")
+        };
+        assert!(!is_valid_jwt(&make_jwt(now + 30)));
+        assert!(is_valid_jwt(&make_jwt(now + 120)));
+
+        assert_eq!(
+            parse_set_cookie_expiry(" Path=/; Max-Age=3600; HttpOnly", 1_000),
+            Some(4_600)
+        );
+        assert_eq!(
+            parse_set_cookie_expiry(" Expires=Sat, 02-Jan-2027 00:00:00 GMT; Path=/", 1_000),
+            Some(1_798_848_000)
+        );
+        // Max-Age wins over Expires per RFC 6265.
+        assert_eq!(
+            parse_set_cookie_expiry(" Expires=Sat, 02-Jan-2027 00:00:00 GMT; Max-Age=600", 1_000),
+            Some(1_600)
+        );
+    }
+
     #[tokio::test]
     async fn mint_access_token_rotates_sso_and_preserves_on_rejection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            // Request 1: valid response rotating ssid
+            // Request 1: valid response rotating ssid + Max-Age
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
             let body = r#"{"type":"response","response":{"parameters":{"uri":"http://localhost/redirect#access_token=NEW_JWT_123&expires_in=3600"}}}"#;
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: ssid=ROTATED_SSID; Path=/; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: ssid=ROTATED_SSID; Path=/; Max-Age=86400; HttpOnly\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
             drop(sock);
 
-            // Request 2: auth rejected — must NOT overwrite stored ssid
+            // Request 2: auth rejected — must NOT overwrite stored ssid or expiry
             let (mut sock, _) = listener.accept().await.unwrap();
             let _ = sock.read(&mut buf).await;
             let body2 = r#"{"type":"auth"}"#;
             let resp2 = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: ssid=SIGNED_OUT_SSID; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: ssid=SIGNED_OUT_SSID; Path=/; Max-Age=10\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body2.len(),
                 body2
             );
@@ -665,14 +758,24 @@ mod tests {
         let api = RiotApiClient::new().unwrap();
         let url = format!("http://{addr}/api/v1/authorization");
         let mut sso = HashMap::from([("ssid".into(), "INITIAL_SSID".into())]);
+        let mut sso_expires = Some(100);
 
-        let tok = api.mint_access_token_at(&url, &mut sso).await.unwrap();
+        let tok = api
+            .mint_access_token_at(&url, &mut sso, &mut sso_expires)
+            .await
+            .unwrap();
         assert_eq!(tok.as_deref(), Some("NEW_JWT_123"));
         assert_eq!(sso.get("ssid").map(String::as_str), Some("ROTATED_SSID"));
+        let rotated_exp = sso_expires.expect("Max-Age must refresh sso_expires");
+        assert!(rotated_exp > 1_700_000_000);
 
-        let tok2 = api.mint_access_token_at(&url, &mut sso).await.unwrap();
+        let tok2 = api
+            .mint_access_token_at(&url, &mut sso, &mut sso_expires)
+            .await
+            .unwrap();
         assert_eq!(tok2, None);
         assert_eq!(sso.get("ssid").map(String::as_str), Some("ROTATED_SSID"));
+        assert_eq!(sso_expires, Some(rotated_exp));
 
         server.await.unwrap();
     }

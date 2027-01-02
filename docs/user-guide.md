@@ -84,7 +84,7 @@ Imports compare normalized seeds and Riot account IDs. Repeated seeds are skippe
 
 The app checks GitHub Releases at startup. You can also select **Settings → Check updates**. Choose **Update now** to start the download. Closing the update dialog before launch cancels it.
 
-When a matching `.sha256` asset exists, the updater stops if it cannot read the checksum or the downloaded file fails verification. If the release has no matching checksum, the updater skips that check.
+The updater verifies every downloaded release against its published `.sha256` checksum over HTTPS on GitHub before installing. If the checksum is missing, unreadable, or does not match, the update is aborted.
 
 ### Reporting a problem
 

@@ -113,8 +113,13 @@ mod tests {
 
     struct Fake;
     impl SessionApi for Fake {
-        async fn mint(&self, cookies: &mut HashMap<String, String>) -> Result<Option<String>> {
+        async fn mint(
+            &self,
+            cookies: &mut HashMap<String, String>,
+            sso_expires: &mut Option<i64>,
+        ) -> Result<Option<String>> {
             cookies.insert("ssid".into(), "rotated".into());
+            *sso_expires = Some(4_102_444_800);
             Ok(Some("new".into()))
         }
     }

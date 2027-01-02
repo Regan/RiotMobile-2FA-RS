@@ -88,7 +88,7 @@ Clones of `AppStorage` share a lock for push history and a revision counter for 
 
 ### Updates
 
-The [updater](../src/net/updater.rs) checks GitHub Releases against the [Cargo package version](../src/version.rs) and verifies the executable when a matching checksum is published. The [update dialog](../src/ui/main_window/updates.rs) associates progress and completion with the current download’s cancellation flag. [`StagedUpdate`](../src/services/updates.rs) checks cancellation again before launch and discards the download on drop unless the launcher accepted it.
+The [updater](../src/net/updater.rs) checks GitHub Releases against the [Cargo package version](../src/version.rs), enforces HTTPS GitHub download hosts and mandatory SHA-256 verification, and swaps the portable executable natively using Windows' running-binary rename (`current.exe → *.old`) with automatic rollback and `--wait-pid` startup cleanup. The [update dialog](../src/ui/main_window/updates.rs) associates progress and completion with the current download’s cancellation flag. [`StagedUpdate`](../src/services/updates.rs) checks cancellation again before launch and discards the download on drop unless the launcher accepted it.
 
 ## Building from source
 

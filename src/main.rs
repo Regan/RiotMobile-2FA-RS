@@ -14,7 +14,9 @@ use gpui_tray::{Icon, Tray};
 use riot_mobile_2fa_rs::core::debug_log;
 use riot_mobile_2fa_rs::core::storage::AppStorage;
 use riot_mobile_2fa_rs::net::fcm::FcmServiceHandle;
+use riot_mobile_2fa_rs::net::login_cdp::cleanup_stale_login_profiles;
 use riot_mobile_2fa_rs::net::riot_api::RiotApiClient;
+use riot_mobile_2fa_rs::net::updater::{cleanup_old_binaries, wait_for_parent_exit_from_args};
 use riot_mobile_2fa_rs::platform::autostart::is_autostart_enabled;
 use riot_mobile_2fa_rs::platform::single_instance::{
     SingleInstanceGuard, activate_existing, default_instance_key,
@@ -39,6 +41,8 @@ actions!(
 
 fn main() {
     set_app_user_model_id(APP_USER_MODEL_ID);
+    wait_for_parent_exit_from_args();
+    cleanup_old_binaries();
 
     let force_debug = std::env::args().any(|a| a == "--debug");
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
@@ -77,6 +81,7 @@ fn main() {
         .build()
         .expect("failed to start Tokio runtime");
     let rt_handle = runtime.handle().clone();
+    rt_handle.spawn_blocking(cleanup_stale_login_profiles);
 
     let api = RiotApiClient::new().expect("failed to build Riot HTTP client");
     let (fcm_tx, fcm_rx) = async_channel::unbounded();

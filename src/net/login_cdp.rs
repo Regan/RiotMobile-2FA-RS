@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
@@ -21,6 +21,12 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
@@ -29,6 +35,8 @@ use windows::core::HSTRING;
 use crate::net::riot_api::SSO_COOKIE_NAMES;
 
 const RIOT_ACCOUNT_URL: &str = "https://account.riotgames.com/";
+const LOGIN_PROFILE_PREFIX: &str = "riotmobile2fa_login_";
+const STALE_PROFILE_AGE: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct CapturedLoginSession {
@@ -42,7 +50,89 @@ struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Chromium helper subprocesses may release profile file locks a few hundred ms after exit.
+        for attempt in 0..8 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 7 => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Windows Job Object configured with `KILL_ON_JOB_CLOSE` so closing the guard terminates
+/// Chromium and every renderer/GPU/network helper subprocess it spawned.
+struct BrowserJobGuard(HANDLE);
+
+unsafe impl Send for BrowserJobGuard {}
+
+impl BrowserJobGuard {
+    fn attach(child: &tokio::process::Child) -> Option<Self> {
+        let raw_proc = child.raw_handle()?;
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            if !set_ok || AssignProcessToJobObject(job, HANDLE(raw_proc)).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+impl Drop for BrowserJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+/// Removes orphaned temporary login browser profiles left in `%TEMP%` after an unexpected exit.
+pub fn cleanup_stale_login_profiles() {
+    cleanup_stale_login_profiles_in(&std::env::temp_dir(), STALE_PROFILE_AGE);
+}
+
+fn cleanup_stale_login_profiles_in(base_dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(LOGIN_PROFILE_PREFIX) {
+            continue;
+        }
+        let is_stale = max_age.is_zero()
+            || entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -142,10 +232,12 @@ pub async fn capture_riot_login(
     })?;
 
     let temp_dir = std::env::temp_dir().join(format!(
-        "riotmobile2fa_login_{}",
+        "{LOGIN_PROFILE_PREFIX}{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&temp_dir).context("failed to create temporary browser profile")?;
+    // Declare `_temp_guard` before `_job_guard` so the Job Object terminates all browser
+    // subprocesses first, releasing file locks before the temporary profile is deleted.
     let _temp_guard = TempDirGuard(temp_dir.clone());
 
     tracing::info!("Launching login browser");
@@ -159,6 +251,7 @@ pub async fn capture_riot_login(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to launch browser {}", browser.display()))?;
+    let _job_guard = BrowserJobGuard::attach(&child);
 
     // Wait up to 15s for Chromium to write DevToolsActivePort
     let ws_url =
@@ -179,7 +272,12 @@ pub async fn capture_riot_login(
     let mut seen_page = false;
 
     let result = loop {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+        }
 
         if cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline {
             break Ok(None);
@@ -394,5 +492,19 @@ mod tests {
             cookie_expiry(&cookies, "auth.riotgames.com", "ssid"),
             Some(1900000000)
         );
+    }
+
+    #[test]
+    fn stale_login_profile_cleanup_removes_only_matching_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let stale = root.path().join(format!("{LOGIN_PROFILE_PREFIX}old123"));
+        let unrelated = root.path().join("other_folder");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("Cookies"), b"temp").unwrap();
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        cleanup_stale_login_profiles_in(root.path(), Duration::ZERO);
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
     }
 }
