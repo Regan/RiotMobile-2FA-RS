@@ -108,7 +108,7 @@ jobs:
             dist/RiotMobile-2FA-RS-portable.exe
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RiotMobile-2FA-RS-windows-x64
           path: |
