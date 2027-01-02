@@ -101,7 +101,7 @@ jobs:
           Get-Item dist\* | Select-Object Name, Length
 
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/RiotMobile-2FA-RS-setup.exe
