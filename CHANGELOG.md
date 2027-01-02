@@ -1,5 +1,27 @@
 # Changelog
 
+## [v1.0.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0) — 2027-01-02
+
+First stable release of **RiotMobile-2FA-RS** for Windows x64.
+
+### Added
+
+- **Per-user Windows installer (`RiotMobile-2FA-RS-setup.exe`)**: Installs to `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` with no administrator prompt, registers a Start Menu shortcut with `AppUserModelID` (`regan.riotmobile2fa.rs`) for native Windows toast branding, offers optional Desktop shortcut and auto-start tasks, cleanly stops any running tray copy via `--quit` during upgrades/installs/uninstalls, and preserves `%APPDATA%\RiotMobile-2FA-RS` on uninstall by default.
+- **Edition-aware in-app updater**: Installed copies automatically download and silently apply `RiotMobile-2FA-RS-setup.exe` (with startup cleanup of `%TEMP%\riotmobile2fa-update-*` folders); portable copies download `RiotMobile-2FA-RS-portable.exe` and perform the native in-place binary swap.
+- **Build provenance & supply-chain polish**: Official GitHub Releases include GitHub Build Provenance Attestations alongside `.sha256` checksums, full Windows PE version metadata, pinned git dependencies, `SECURITY.md`, structured bug report templates, and grouped Dependabot config.
+- **Settings UX**: Added tooltips across Settings buttons and a dedicated **SOFTWARE UPDATES → Check for updates** section.
+
+### Changed
+
+- **Portable release naming**: Standalone release executable is named `RiotMobile-2FA-RS-portable.exe` (+ `.sha256`) alongside `RiotMobile-2FA-RS-setup.exe` (+ `.sha256`).
+- **Full dependency refresh**: Upgraded the Rust dependency stack to the latest stable releases (`reqwest 0.13` with native Windows TLS verification via `rustls-platform-verifier` + `ring`, `tokio-tungstenite 0.30`, `windows 0.101`, `rfd 0.18`, `base64 0.23`, `flate2 1.2`, `rand 0.10`, and the RustCrypto 2026 suite: `hmac 0.13`, `sha2 0.11`, `hkdf 0.13`, `p256 0.14`, `aes-gcm 0.11`, `argon2 0.6`).
+- **Documentation & screenshots**: Refreshed `README.md`, `docs/user-guide.md`, `docs/architecture.md`, and all screenshots for v1.0.
+
+### Fixed
+
+- **Modal toast layering**: Floating toast notifications (such as `"You're on the latest version"`, `"Updated Windows startup path"`, and `"Copied to clipboard"`) now render cleanly above open modals instead of behind the modal backdrop.
+- **NVIDIA ShadowPlay / Instant Replay**: Removed `WDA_EXCLUDEFROMCAPTURE` from the QR scanner overlay so opening the QR scanner no longer triggers NVIDIA DRM pauses.
+
 ## [v1.0.0-rc.2](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v1.0.0-rc.2) — 2027-01-02 *(Pre-release)*
 
 ### Changed
