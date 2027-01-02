@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.2.0](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.2.0) — 2027-01-02
+
+### Changed
+
+- Drag the six-dot handle beside an account to reorder it. A cyan line shows where it will land. Clear the search to see the handles. The QR picker follows your saved order.
+- Browser enrollment now checks the Riot account ID before enabling MFA. If the account is already saved, choose **Refresh Session (Login)** on its card.
+- Import previews flag repeated accounts in the same file and block session merges when a seed and Riot account ID disagree.
+
 ## [v0.1.7](https://github.com/Regan/RiotMobile-2FA-RS/releases/tag/v0.1.7) — 2027-01-01
 
 ### Changed
