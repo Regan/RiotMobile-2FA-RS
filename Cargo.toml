@@ -78,7 +78,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 raw-window-handle = "0.6"
-rfd = "0.15"
+rfd = "0.18"
 open = "5"
 
 # Diagnostics & utilities
