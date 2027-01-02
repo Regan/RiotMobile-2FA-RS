@@ -88,7 +88,7 @@ Clones of `AppStorage` share a lock for push history and a revision counter for 
 
 ### Updates
 
-The [updater](../src/net/updater.rs) checks GitHub Releases against the [Cargo package version](../src/version.rs), enforces HTTPS GitHub download hosts and mandatory SHA-256 verification, and swaps the portable executable natively using Windows' running-binary rename (`current.exe → *.old`) with automatic rollback and `--wait-pid` startup cleanup. The [update dialog](../src/ui/main_window/updates.rs) associates progress and completion with the current download’s cancellation flag. [`StagedUpdate`](../src/services/updates.rs) checks cancellation again before launch and discards the download on drop unless the launcher accepted it.
+The [updater](../src/net/updater.rs) checks GitHub Releases against the [Cargo package version](../src/version.rs) and enforces HTTPS GitHub download hosts plus mandatory SHA-256 verification. It detects installed copies by checking for a sibling `unins000.exe` (downloading `RiotMobile-2FA-RS-setup.exe` and invoking a silent Inno Setup upgrade, where the installer uses `--quit` over the single-instance Named Pipe to shut down the tray app cleanly), while portable copies download `RiotMobile-2FA-RS-portable.exe` and swap natively using Windows' running-binary rename (`current.exe → *.old`) with automatic rollback and `--wait-pid` startup cleanup. The [update dialog](../src/ui/main_window/updates.rs) associates progress and completion with the current download’s cancellation flag. [`StagedUpdate`](../src/services/updates.rs) checks cancellation again before launch and discards the download on drop unless the launcher accepted it.
 
 ## Building from source
 

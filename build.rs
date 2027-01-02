@@ -10,6 +10,10 @@ fn main() {
                 "FileDescription",
                 "Riot Mobile 2FA Desktop Client (Rust + GPUI)",
             );
+            res.set("CompanyName", "Regan");
+            res.set("OriginalFilename", "RiotMobile-2FA-RS.exe");
+            res.set("InternalName", "RiotMobile-2FA-RS");
+            res.set("LegalCopyright", "MIT License - Regan");
             let _ = res.compile();
         }
     }

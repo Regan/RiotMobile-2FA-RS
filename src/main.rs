@@ -19,7 +19,7 @@ use riot_mobile_2fa_rs::net::riot_api::RiotApiClient;
 use riot_mobile_2fa_rs::net::updater::{cleanup_old_binaries, wait_for_parent_exit_from_args};
 use riot_mobile_2fa_rs::platform::autostart::is_autostart_enabled;
 use riot_mobile_2fa_rs::platform::single_instance::{
-    SingleInstanceGuard, activate_existing, default_instance_key,
+    InstanceMessage, SingleInstanceGuard, activate_existing, default_instance_key, quit_and_wait,
 };
 use riot_mobile_2fa_rs::platform::window_ext::{TrayWindow, set_app_user_model_id};
 use riot_mobile_2fa_rs::ui::main_window::{AppCommand, GlobalTray, MainWindow, WindowDependencies};
@@ -46,10 +46,15 @@ fn main() {
 
     let force_debug = std::env::args().any(|a| a == "--debug");
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
-    let storage = AppStorage::new_default().expect("failed to resolve %APPDATA%");
+    let request_quit = std::env::args().any(|a| a == "--quit");
 
-    // Single-instance Windows named mutex + Named Pipe wakeup
+    // Single-instance Windows named mutex + Named Pipe IPC
     let instance_key = default_instance_key();
+    if request_quit {
+        let _ = quit_and_wait(&instance_key, Duration::from_secs(5));
+        return;
+    }
+    let storage = AppStorage::new_default().expect("failed to resolve %APPDATA%");
     let Some(instance_guard) = SingleInstanceGuard::try_acquire(instance_key.clone()) else {
         let _ = activate_existing(&instance_key, Duration::from_secs(5));
         return;
@@ -89,13 +94,17 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded::<AppCommand>();
 
-    // Forward single-instance Named Pipe wakeups into the GPUI command channel
-    let (wake_tx, wake_rx) = async_channel::bounded::<()>(4);
+    // Forward single-instance Named Pipe messages into the GPUI command channel
+    let (wake_tx, wake_rx) = async_channel::bounded::<InstanceMessage>(4);
     instance_guard.spawn_listener(&rt_handle, wake_tx);
     let cmd_tx_wake = cmd_tx.clone();
     rt_handle.spawn(async move {
-        while wake_rx.recv().await.is_ok() {
-            let _ = cmd_tx_wake.send(AppCommand::ShowMainWindow).await;
+        while let Ok(msg) = wake_rx.recv().await {
+            let cmd = match msg {
+                InstanceMessage::Show => AppCommand::ShowMainWindow,
+                InstanceMessage::Quit => AppCommand::QuitApp,
+            };
+            let _ = cmd_tx_wake.send(cmd).await;
         }
     });
 

@@ -7,13 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0). Leave blank to build & upload artifact only."
+        description: "Release tag to publish (e.g. v1.0.0-rc.1). Leave blank to build & upload artifact only."
         required: false
         default: ""
         type: string
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-windows:
@@ -27,28 +29,93 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --lib
+      - name: Run full test suite
+        run: cargo test --locked --all-targets
 
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package executable & SHA-256 checksum
+      - name: Package portable binary, Windows installer, and SHA-256 checksums
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
+          $ErrorActionPreference = 'Stop'
+
+          $rawTag = if ($env:INPUT_TAG) {
+            $env:INPUT_TAG
+          } elseif ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF_NAME
+          } else {
+            ''
+          }
+
+          if ([string]::IsNullOrWhiteSpace($rawTag)) {
+            $cargo = Get-Content Cargo.toml -Raw
+            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $appVersion = $Matches[1]
+            } else {
+              throw "Could not determine version from Cargo.toml"
+            }
+          } else {
+            $appVersion = $rawTag.TrimStart('v', 'V')
+          }
+
+          $baseVer = ($appVersion -split '[-+]')[0]
+          $parts = $baseVer.Split('.')
+          $major = if ($parts.Length -ge 1 -and $parts[0] -match '^\d+$') { $parts[0] } else { '0' }
+          $minor = if ($parts.Length -ge 2 -and $parts[1] -match '^\d+$') { $parts[1] } else { '0' }
+          $patch = if ($parts.Length -ge 3 -and $parts[2] -match '^\d+$') { $parts[2] } else { '0' }
+          $numericVersion = "$major.$minor.$patch.0"
+          Write-Host "Packaging AppVersion=$appVersion (NumericVersion=$numericVersion)"
+
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\RiotMobile-2FA-RS.exe dist\RiotMobile-2FA-RS.exe
-          $hash = (Get-FileHash dist\RiotMobile-2FA-RS.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  RiotMobile-2FA-RS.exe" | Out-File -Encoding ascii -NoNewline dist\RiotMobile-2FA-RS.exe.sha256
+
+          Copy-Item target\release\RiotMobile-2FA-RS.exe dist\RiotMobile-2FA-RS-portable.exe -Force
+          $portableHash = (Get-FileHash dist\RiotMobile-2FA-RS-portable.exe -Algorithm SHA256).Hash.ToLower()
+          "$portableHash  RiotMobile-2FA-RS-portable.exe" | Out-File -Encoding ascii -NoNewline dist\RiotMobile-2FA-RS-portable.exe.sha256
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $isccPath = if ($iscc) {
+            $iscc.Source
+          } else {
+            Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $isccPath)) {
+            throw "Inno Setup compiler (ISCC.exe) not found at $isccPath"
+          }
+
+          & $isccPath "/DAppVersion=$appVersion" "/DNumericVersion=$numericVersion" "installer\RiotMobile-2FA-RS.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path dist\RiotMobile-2FA-RS-setup.exe)) {
+            throw "Expected installer dist\RiotMobile-2FA-RS-setup.exe was not created"
+          }
+
+          $setupHash = (Get-FileHash dist\RiotMobile-2FA-RS-setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  RiotMobile-2FA-RS-setup.exe" | Out-File -Encoding ascii -NoNewline dist\RiotMobile-2FA-RS-setup.exe.sha256
+
           Get-Item dist\* | Select-Object Name, Length
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/RiotMobile-2FA-RS-setup.exe
+            dist/RiotMobile-2FA-RS-portable.exe
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: RiotMobile-2FA-RS-windows-x64
           path: |
-            dist/RiotMobile-2FA-RS.exe
-            dist/RiotMobile-2FA-RS.exe.sha256
+            dist/RiotMobile-2FA-RS-setup.exe
+            dist/RiotMobile-2FA-RS-setup.exe.sha256
+            dist/RiotMobile-2FA-RS-portable.exe
+            dist/RiotMobile-2FA-RS-portable.exe.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
@@ -56,8 +123,11 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: RiotMobile-2FA-RS ${{ inputs.tag || github.ref_name }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
           body_path: ${{ hashFiles(format('.github/releases/{0}.md', inputs.tag || github.ref_name)) && format('.github/releases/{0}.md', inputs.tag || github.ref_name) || '' }}
           files: |
-            dist/RiotMobile-2FA-RS.exe
-            dist/RiotMobile-2FA-RS.exe.sha256
+            dist/RiotMobile-2FA-RS-setup.exe
+            dist/RiotMobile-2FA-RS-setup.exe.sha256
+            dist/RiotMobile-2FA-RS-portable.exe
+            dist/RiotMobile-2FA-RS-portable.exe.sha256

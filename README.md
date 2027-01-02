@@ -3,7 +3,7 @@
   <h1>RiotMobile-2FA-RS</h1>
   <p>Copy Riot 2FA codes, review push requests, and scan sign-in QR codes from the Windows system tray.</p>
   <p>
-    <strong><a href="https://github.com/Regan/RiotMobile-2FA-RS/releases/latest/download/RiotMobile-2FA-RS.exe">Download for Windows x64</a></strong> ·
+    <strong><a href="https://github.com/Regan/RiotMobile-2FA-RS/releases/latest">Download for Windows x64</a></strong> ·
     <a href="docs/user-guide.md#verify-the-download">Verify download</a> ·
     <a href="https://github.com/Regan/RiotMobile-2FA-RS/releases">All releases</a>
   </p>
@@ -21,12 +21,19 @@
 
 <img align="right" src="docs/screenshots/main-window.png" width="265" alt="Account cards with masked codes, Copy buttons, and countdown rings" />
 
-On Windows 10 or 11 (x64), save `RiotMobile-2FA-RS.exe` in a folder you plan to keep. Open it and choose how to add your account.
+On Windows 10 or 11 (x64), choose either download from [Releases](https://github.com/Regan/RiotMobile-2FA-RS/releases):
 
-- **+ Add** — To enroll a new account, enable email MFA on your Riot account first. Then complete sign-in in Chrome, Edge, or Brave.
-- [**Import**](docs/user-guide.md#import-an-existing-account) — Bring over existing Riot2FA accounts, a share code, or a manual seed.
+- **Windows Installer (`RiotMobile-2FA-RS-setup.exe`)** *(recommended)* — Per-user install to `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` (no administrator prompt), Start Menu shortcut with native Windows toast branding, optional desktop shortcut and auto-start, and clean Add/Remove Programs uninstall.
+- **Portable (`RiotMobile-2FA-RS-portable.exe`)** — Single standalone executable. Save it in a folder you plan to keep and open it directly.
 
-Click **Copy** to get a six-digit code without revealing it. Hover to peek, or click the code to reveal and copy it. If the ring is almost empty, wait for the next code.
+Both editions share the same DPAPI-encrypted vault in `%APPDATA%\RiotMobile-2FA-RS\`, and the built-in updater automatically matches whichever edition you run.
+
+Open the app and choose how to add your account:
+
+- **+ Add** — To enroll a new account, enable email MFA on your Riot account first. Then complete sign-in in Chrome, Edge, or Brave (or choose another Chromium browser in **Settings**).
+- [**Import**](docs/user-guide.md#import-an-existing-account) — Restore an encrypted `.r2fabak` backup, migrate existing Riot2FA accounts, or paste a share code or manual seed.
+
+Click **Copy** to get a six-digit code without revealing it. Hover to peek, or click the code to reveal and copy it. Copied secrets are excluded from Windows Clipboard History and auto-cleared after 30 seconds by default.
 
 **Want push requests after a restart?** Turn on **Settings → Start with Windows**. Closing the window keeps the app in the tray. Choose **Show** to reopen it or **Quit** to exit.
 
@@ -34,7 +41,12 @@ Click **Copy** to get a six-digit code without revealing it. Hover to peek, or c
 
 <a name="features"></a>
 
-Drag the six-dot handle to [reorder accounts](docs/user-guide.md#organize-accounts).
+## Highlights
+
+- **Fast tray workflow**: `Ctrl+F` to search, `Enter` to copy the top match, drag the six-dot handle to [reorder accounts](docs/user-guide.md#organize-accounts), and **⋮ → Rename** to customize names.
+- **Encrypted backups & Riot2FA export**: Back up your vault to passphrase-encrypted `.r2fabak` files (Argon2id + AES-256-GCM) or export Riot2FA-compatible JSON from **Settings → Export…**.
+- **Privacy & streaming**: Enable **Settings → Hide window from screen capture** (Streamer mode) to hide accounts and push prompts from OBS/Discord, toggle OpenStreetMap city lookups, and review handled prompts under **Settings → Activity**.
+- **Signed-hash updates**: In-app updates check GitHub Releases over HTTPS and verify the published `.sha256` checksum before installing.
 
 ## What the status labels mean
 
@@ -47,7 +59,7 @@ The **title bar** shows this PC’s push connection. **Push** means connected, *
 | **Session expired** | Refresh the session from **⋮**. Your existing code seed stays the same. |
 
 > [!IMPORTANT]
-> Only approve sign-ins you started. Keep seeds and share codes private. A share code can include session cookies and an access token.
+> Only approve sign-ins you started. Keep seeds, `.r2fabak` passphrases, and share codes private. A share code can include session cookies and an access token.
 
 <a name="migrating-from-riot2fa"></a>
 <a name="security--storage"></a>
@@ -55,7 +67,7 @@ The **title bar** shows this PC’s push connection. **Push** means connected, *
 
 ## Help and development
 
-- [Import from Riot2FA](docs/user-guide.md#import-an-existing-account) · [Troubleshooting](docs/user-guide.md#troubleshooting) · [Privacy and storage](docs/user-guide.md#privacy-and-storage)
+- [User guide & troubleshooting](docs/user-guide.md) · [Import & export](docs/user-guide.md#import-and-export) · [Security policy](SECURITY.md)
 - [Build and test](docs/architecture.md#building-from-source) · [Architecture](docs/architecture.md) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/Regan/RiotMobile-2FA-RS/issues)
 
 ## Credits

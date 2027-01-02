@@ -1966,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "gpui-tray"
 version = "0.4.0"
-source = "git+https://github.com/domenkozar/gpui-tray?branch=main#796804552b9aabd0484a3f667a34dd7cceb6e71d"
+source = "git+https://github.com/domenkozar/gpui-tray?rev=796804552b9aabd0484a3f667a34dd7cceb6e71d#796804552b9aabd0484a3f667a34dd7cceb6e71d"
 dependencies = [
  "async-channel",
  "gpui",

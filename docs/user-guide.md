@@ -4,15 +4,21 @@
 
 ## Verify the download
 
-Download `RiotMobile-2FA-RS.exe` and `RiotMobile-2FA-RS.exe.sha256` from the [same release](https://github.com/Regan/RiotMobile-2FA-RS/releases/latest). Open PowerShell in the folder containing both files.
+Download either the installer (`RiotMobile-2FA-RS-setup.exe`) or the portable executable (`RiotMobile-2FA-RS-portable.exe`) along with its matching `.sha256` file from the [same release](https://github.com/Regan/RiotMobile-2FA-RS/releases). Open PowerShell in the folder containing both files.
 
 ```powershell
-$actual = (Get-FileHash .\RiotMobile-2FA-RS.exe -Algorithm SHA256).Hash
-$expected = (Get-Content .\RiotMobile-2FA-RS.exe.sha256 -Raw).Split(' ')[0]
+# Replace with RiotMobile-2FA-RS-portable.exe if you downloaded the portable build
+$file = ".\RiotMobile-2FA-RS-setup.exe"
+$actual = (Get-FileHash $file -Algorithm SHA256).Hash
+$expected = (Get-Content "$file.sha256" -Raw).Split(' ')[0]
 $actual -eq $expected
 ```
 
-`True` means the executable matches the published checksum. If you see `False`, discard the download and check that you selected both files from the same release.
+`True` means the executable matches the published checksum. If you see `False`, discard the download and check that you selected both files from the same release. You can also verify official GitHub Build Provenance Attestations with the [GitHub CLI](https://cli.github.com/):
+
+```powershell
+gh attestation verify .\RiotMobile-2FA-RS-setup.exe -R Regan/RiotMobile-2FA-RS
+```
 
 <a name="import-an-existing-account"></a>
 
@@ -84,11 +90,11 @@ Imports compare normalized seeds and Riot account IDs. Repeated seeds are skippe
 
 The app checks GitHub Releases at startup. You can also select **Settings → Check for updates**. Choose **Update now** to start the download. Closing the update dialog before launch cancels it.
 
-The updater verifies every downloaded release against its published `.sha256` checksum over HTTPS on GitHub before installing. If the checksum is missing, unreadable, or does not match, the update is aborted.
+Installed copies automatically download `RiotMobile-2FA-RS-setup.exe` and run a silent upgrade; portable copies download `RiotMobile-2FA-RS-portable.exe` and swap the running binary in place. Every download is verified against its published `.sha256` checksum over HTTPS on GitHub before installing. If the checksum is missing, unreadable, or does not match, the update is aborted.
 
 ### Reporting a problem
 
-Choose **Quit** in the tray menu. From the executable’s folder, run `.\RiotMobile-2FA-RS.exe --debug` in PowerShell. You can also set `$env:RIOT2FA_DEBUG = "1"` before launch. Choose **Open debug log** from the tray menu and review the log for personal information before sharing it.
+Choose **Quit** in the tray menu. From the executable’s folder (for example `%LOCALAPPDATA%\Programs\RiotMobile-2FA-RS` if installed, or wherever you saved the portable build), run `.\RiotMobile-2FA-RS.exe --debug` (or `.\RiotMobile-2FA-RS-portable.exe --debug`) in PowerShell. You can also set `$env:RIOT2FA_DEBUG = "1"` before launch. Choose **Open debug log** from the tray menu and review the log for personal information before sharing it.
 
 Include the app version, Windows version, steps to reproduce, and what you expected in the [issue report](https://github.com/Regan/RiotMobile-2FA-RS/issues). For a tray issue, mention whether it happens after Windows sign-in, a normal launch, or both. Remove account names, codes, QR images, and credentials from any attachments.
 

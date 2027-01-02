@@ -45,14 +45,55 @@ fn parse_version(raw: &str) -> Option<Version> {
         .then(|| Version::new(major, minor, 0))
 }
 
+/// Returns `true` if `exe_path` sits alongside an Inno Setup uninstaller (`unins000.exe`),
+/// indicating a per-user installed copy rather than a standalone portable executable.
+pub fn is_installed_copy(exe_path: &Path) -> bool {
+    exe_path
+        .parent()
+        .is_some_and(|dir| dir.join("unins000.exe").is_file())
+}
+
+fn select_release_asset(assets: &[Value], is_installed: bool) -> Option<(String, String)> {
+    let find_asset = |predicate: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+        assets.iter().find_map(|a| {
+            let name = a.get("name").and_then(Value::as_str)?;
+            if predicate(&name.to_ascii_lowercase()) {
+                let url = a.get("browser_download_url").and_then(Value::as_str)?;
+                Some((name.to_string(), url.to_string()))
+            } else {
+                None
+            }
+        })
+    };
+
+    if is_installed {
+        find_asset(&|n| n.ends_with("-setup.exe")).or_else(|| find_asset(&|n| n.ends_with(".exe")))
+    } else {
+        find_asset(&|n| n.ends_with("-portable.exe"))
+            .or_else(|| find_asset(&|n| n.ends_with(".exe") && !n.ends_with("-setup.exe")))
+            .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
+    }
+}
+
 pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    check_for_update_at(&api_url, VERSION).await
+    let installed = std::env::current_exe()
+        .map(|exe| is_installed_copy(&exe))
+        .unwrap_or(false);
+    check_for_update_at_mode(&api_url, VERSION, installed).await
 }
 
 pub async fn check_for_update_at(
     api_url: &str,
     current_version: &str,
+) -> Result<Option<UpdateInfo>> {
+    check_for_update_at_mode(api_url, current_version, false).await
+}
+
+async fn check_for_update_at_mode(
+    api_url: &str,
+    current_version: &str,
+    is_installed: bool,
 ) -> Result<Option<UpdateInfo>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -83,24 +124,20 @@ pub async fn check_for_update_at(
         .cloned()
         .unwrap_or_default();
 
-    let find_asset = |predicate: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+    let chosen = select_release_asset(&assets, is_installed);
+
+    let sha256_url = chosen.as_ref().and_then(|(name, _)| {
+        let target_sha = format!("{}.sha256", name.to_ascii_lowercase());
         assets.iter().find_map(|a| {
-            let name = a.get("name").and_then(Value::as_str)?;
-            if predicate(&name.to_ascii_lowercase()) {
-                let url = a.get("browser_download_url").and_then(Value::as_str)?;
-                Some((name.to_string(), url.to_string()))
+            let n = a.get("name").and_then(Value::as_str)?;
+            if n.eq_ignore_ascii_case(&target_sha) {
+                a.get("browser_download_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
             } else {
                 None
             }
         })
-    };
-
-    let chosen =
-        find_asset(&|n| n.ends_with("-setup.exe")).or_else(|| find_asset(&|n| n.ends_with(".exe")));
-
-    let sha256_url = chosen.as_ref().and_then(|(name, _)| {
-        let target_sha = format!("{}.sha256", name.to_ascii_lowercase());
-        find_asset(&|n| n == target_sha).map(|(_, url)| url)
     });
 
     Ok(Some(UpdateInfo {
@@ -216,7 +253,7 @@ async fn download_update_inner(
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir(&dir)?;
-        dir.join("RiotMobile-2FA-RS-Setup.exe")
+        dir.join("RiotMobile-2FA-RS-setup.exe")
     } else {
         let mut s = target_exe.as_os_str().to_os_string();
         s.push(format!(".{}.new", uuid::Uuid::new_v4().simple()));
@@ -268,7 +305,8 @@ pub(crate) fn discard_download(path: &Path) {
     let _ = fs::remove_file(path);
     if path
         .file_name()
-        .is_some_and(|n| n == "RiotMobile-2FA-RS-Setup.exe")
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("RiotMobile-2FA-RS-setup.exe"))
         && let Some(parent) = path.parent()
     {
         let _ = fs::remove_dir(parent);
@@ -336,6 +374,7 @@ pub fn launch_swap(new_path: &Path) -> Result<()> {
 
     if name_lower.ends_with("-setup.exe") {
         Command::new(new_path)
+            .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
             .spawn()
             .with_context(|| format!("failed to start installer {}", new_path.display()))?;
         return Ok(());
@@ -428,6 +467,7 @@ mod tests {
         assert_eq!(parse_version("v1.2"), Some(Version::new(1, 2, 0)));
         assert_eq!(parse_version("vgarbage"), None);
         assert_eq!(parse_version(""), None);
+        assert!(parse_version("v1.0.0-rc.1").unwrap() < parse_version("v1.0.0").unwrap());
     }
 
     #[tokio::test]
@@ -532,6 +572,45 @@ mod tests {
         let missing = dir.path().join("missing.new");
         assert!(swap_executable(&exe, &missing).is_err());
         assert_eq!(fs::read(&exe).unwrap(), b"v2-binary");
+    }
+
+    #[test]
+    fn installed_vs_portable_asset_selection() {
+        let dir = TempDir::new().unwrap();
+        let exe = dir.path().join("RiotMobile-2FA-RS.exe");
+        fs::write(&exe, b"exe").unwrap();
+        assert!(!is_installed_copy(&exe));
+        fs::write(dir.path().join("unins000.exe"), b"unins").unwrap();
+        assert!(is_installed_copy(&exe));
+
+        let assets = vec![
+            serde_json::json!({
+                "name": "RiotMobile-2FA-RS-setup.exe",
+                "browser_download_url": "https://github.com/Regan/RiotMobile-2FA-RS/releases/download/v1.0.0/RiotMobile-2FA-RS-setup.exe"
+            }),
+            serde_json::json!({
+                "name": "RiotMobile-2FA-RS-portable.exe",
+                "browser_download_url": "https://github.com/Regan/RiotMobile-2FA-RS/releases/download/v1.0.0/RiotMobile-2FA-RS-portable.exe"
+            }),
+        ];
+        assert_eq!(
+            select_release_asset(&assets, true).unwrap().0,
+            "RiotMobile-2FA-RS-setup.exe"
+        );
+        assert_eq!(
+            select_release_asset(&assets, false).unwrap().0,
+            "RiotMobile-2FA-RS-portable.exe"
+        );
+
+        // Older releases only shipped a single RiotMobile-2FA-RS.exe binary.
+        let legacy_assets = vec![serde_json::json!({
+            "name": "RiotMobile-2FA-RS.exe",
+            "browser_download_url": "https://github.com/Regan/RiotMobile-2FA-RS/releases/download/v0.4.0/RiotMobile-2FA-RS.exe"
+        })];
+        assert_eq!(
+            select_release_asset(&legacy_assets, false).unwrap().0,
+            "RiotMobile-2FA-RS.exe"
+        );
     }
 
     #[tokio::test]
