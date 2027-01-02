@@ -46,8 +46,8 @@ gh attestation verify .\RiotMobile-2FA-RS-setup.exe -R Regan/RiotMobile-2FA-RS
 
 Open **Settings → Export…**:
 
-- **Encrypted Backup (`.r2fabak`)** *(recommended)* — Protects your accounts with a passphrase (Argon2id + AES-256-GCM) so you can safely back up to a USB drive or cloud storage and restore on another PC or after reinstalling Windows. Leave **Include Riot sessions** unchecked for cold backups (6-digit codes work immediately after restore), or check it when moving directly to a new PC.
-- **Riot2FA JSON (`accounts.json`)** — Writes unencrypted JSON compatible with `Askin242/RiotGames-Mobile-2FA-Bypass` so you can switch back in bulk. Delete the exported JSON once moved. If you also export `fcm_credentials.json`, quit RiotMobile-2FA-RS before starting Riot2FA.
+- **Encrypted Backup (`.r2fabak`)** *(recommended)* — Protects your accounts with a passphrase (Argon2id + AES-256-GCM, up to 10 MiB) so you can safely back up to a USB drive or cloud storage and restore on another PC or after reinstalling Windows. Leave **Include Riot sessions** unchecked for cold backups (6-digit codes work immediately after restore), or check it when moving directly to a new PC.
+- **Riot2FA JSON (`accounts.json`)** — Writes unencrypted JSON compatible with `Askin242/RiotGames-Mobile-2FA-Bypass` so you can switch back in bulk. Choose an empty folder (if any Riot2FA files already exist, the app asks before replacing them and rolls back on write errors). Delete the exported JSON once moved. If you also export `fcm_credentials.json`, quit RiotMobile-2FA-RS before starting Riot2FA.
 
 To share a single account, choose **⋮ → Share Account**. You can toggle **Include saved Riot session (Push & QR)** off to generate a seed-only `RIOT2FA1-` code without live session cookies.
 
@@ -77,7 +77,7 @@ Imports compare normalized seeds and Riot account IDs. Repeated seeds are skippe
 - **Search & keyboard shortcuts** — Press `Ctrl+F` to jump to **Search accounts**, `Enter` to copy the top matching account’s code, or `Esc` / **×** to clear the filter. Text fields support click-and-drag highlighting, double-click select-all, `Ctrl+A`, and `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) undo/redo.
 - **Rename** — Use **⋮ → Rename** to edit a card’s display name (`Riot Name#TAG`).
 - **Codes & clipboard privacy** — Codes rotate every 30 seconds. Click a revealed code again (or hide the window) to mask it. Copied codes, seeds, and share codes are excluded from Windows Clipboard History (`Win+V`) and Cloud Clipboard, and auto-cleared after 30 seconds if unchanged (configurable in **Settings**).
-- **Streamer mode** — Turn on **Settings → Hide window from screen capture** to hide the main window and push prompts from OBS, Discord, and screen recorders (note: Windows capture exclusion may pause NVIDIA ShadowPlay while active).
+- **Streamer mode** — Turn on **Settings → Hide window from screen capture** to hide the main window and push prompts from OBS, Discord, and screen recorders, and to replace account names in Windows login toast notifications with a generic message (note: Windows capture exclusion may pause NVIDIA ShadowPlay while active).
 - **Scan QR** — Captures a Riot sign-in QR code on screen without triggering NVIDIA ShadowPlay DRM pauses. Choose an account after scanning, or click a card’s QR button to select the account first, then confirm the request.
 - **Push prompts** — Appear even while the main window is hidden, with a live 180-second expiry countdown and `Esc` to dismiss. Check the account, time, and location. Choose **Refuse** for an unexpected sign-in, and review this session’s handled prompts under **Settings → Activity**.
 - **Tray window** — Anchors above the Windows system tray. Press `Esc` (with no open modal or search filter) or click another app to hide it, then choose **Show** from the tray menu to reopen it. Switching away to copy a share code keeps an open import in progress.
@@ -105,7 +105,9 @@ Imports compare normalized seeds and Riot account IDs. Repeated seeds are skippe
 
 The app checks GitHub Releases automatically at startup, or on demand via **Settings → SOFTWARE UPDATES → Check for updates**. Choose **Update now** to start the download; closing the update dialog before launch cancels it.
 
-Installed copies automatically download `RiotMobile-2FA-RS-setup.exe` and run a silent upgrade (closing the running tray copy cleanly and relaunching); portable copies download `RiotMobile-2FA-RS-portable.exe` and swap the running binary in place. Every download enforces HTTPS on GitHub Releases and verifies the published `.sha256` checksum before installing.
+Installed copies automatically download `RiotMobile-2FA-RS-setup.exe` and run a silent upgrade (preserving your current Windows startup preference, closing the running tray copy cleanly, and relaunching); portable copies download `RiotMobile-2FA-RS-portable.exe` and swap the running binary in place. Every download enforces HTTPS on GitHub Releases and verifies the published `.sha256` checksum before installing.
+
+> **Upgrading from `v0.4.0`:** Earlier `v0.4.0` portable copies prefer the installer when updating in-app. If you are on `v0.4.0` and want to stay portable, quit `v0.4.0` from the tray menu and replace the executable manually with `RiotMobile-2FA-RS-portable.exe` — future updates from `v1.0+` will stay portable automatically.
 
 ### Reporting a problem
 
@@ -120,6 +122,7 @@ All user data lives in `%APPDATA%\RiotMobile-2FA-RS\`. The Windows Data Protecti
 | File | Contents | Storage |
 | --- | --- | --- |
 | `accounts.dat` | Account names, seeds, Riot IDs, and saved sessions | Windows DPAPI |
+| `pending-enrollment.dat` | Temporary crash-recovery copy during new account enrollment (deleted once saved) | Windows DPAPI |
 | `fcm_credentials.dat` | Push registration and device keys | Windows DPAPI |
 | `fcm_persistent_ids.json` | Up to 256 recent push message IDs | Plain JSON |
 | `settings.json` | Preferences and optional custom browser path | Plain JSON |

@@ -23,6 +23,8 @@ use crate::ui::scrollbar::ScrollbarState;
 use crate::ui::text_input::TextInput;
 use gpui::{Context, Entity, FocusHandle, Focusable, KeyDownEvent, Window, prelude::*};
 
+#[cfg(test)]
+mod dialog_tests;
 mod export;
 mod import;
 mod login;
@@ -102,8 +104,7 @@ pub struct MainWindow {
     main_hwnd: Option<windows::Win32::Foundation::HWND>,
     tray_window: TrayWindow,
     window_visible: Arc<AtomicBool>,
-    login_busy: bool,
-    login_cancel: Option<Arc<AtomicBool>>,
+    login: login::LoginState,
     qr_busy: bool,
     file_dialog_busy: bool,
     active_prompt_suuids: HashSet<String>,
@@ -283,7 +284,7 @@ impl MainWindow {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             storage,
             settings,
             api,
@@ -309,8 +310,7 @@ impl MainWindow {
             main_hwnd,
             tray_window: TrayWindow::new(!window_visible.load(Ordering::Relaxed)),
             window_visible,
-            login_busy: false,
-            login_cancel: None,
+            login: login::LoginState::Idle,
             qr_busy: false,
             file_dialog_busy: false,
             active_prompt_suuids: HashSet::new(),
@@ -321,7 +321,9 @@ impl MainWindow {
             toast_text: None,
             toast_deadline: None,
             modal,
-        }
+        };
+        view.recover_login(cx);
+        view
     }
 
     pub fn has_existing_fcm_creds(&self) -> bool {
@@ -438,9 +440,16 @@ impl MainWindow {
                 }
             }
             AppCommand::QuitApp => {
-                if let Some(cancel) = &self.login_cancel {
-                    cancel.store(true, Ordering::Relaxed);
+                if self.login.prevents_exit() {
+                    self.restore_from_tray(window, cx);
+                    self.warn(
+                        "Account not yet saved",
+                        "Wait for enrollment to finish or use Retry save before quitting.",
+                        cx,
+                    );
+                    return;
                 }
+                self.login.cancel();
                 self.fcm.stop();
                 cx.quit();
             }
@@ -504,13 +513,9 @@ impl MainWindow {
                     return;
                 }
 
-                show_toast_notification(
-                    "Riot login attempt",
-                    &format!(
-                        "Approve or deny the login for {}.",
-                        push.display_riot_id(&account.name)
-                    ),
-                );
+                let body =
+                    push_notification_body(self.settings.hide_from_capture, &push, &account.name);
+                show_toast_notification("Riot login attempt", &body);
 
                 MfaPromptWindow::open(
                     *push,
@@ -778,9 +783,43 @@ impl Focusable for MainWindow {
         self.focus_handle.clone()
     }
 }
+fn push_notification_body(
+    private: bool,
+    push: &crate::core::models::MfaPushPayload,
+    account: &str,
+) -> String {
+    if private {
+        "Open the app to review the login request.".into()
+    } else {
+        format!(
+            "Approve or deny the login for {}.",
+            push.display_riot_id(account)
+        )
+    }
+}
+
 fn compute_codes(accounts: &[Account]) -> Vec<String> {
     accounts
         .iter()
         .map(|a| get_code(&a.seed).unwrap_or_else(|_| "ERROR".to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::models::MfaPushPayload;
+
+    #[test]
+    fn streamer_mode_redacts_account_name_in_push_notification() {
+        let mut push = MfaPushPayload::from_json_map(serde_json::Map::new());
+        push.riot_id_game_name = Some("Jett".into());
+        push.riot_id_tag_line = Some("NA1".into());
+        let public = push_notification_body(false, &push, "Jett#NA1");
+        assert!(public.contains("Jett#NA1"));
+
+        let private = push_notification_body(true, &push, "Jett#NA1");
+        assert_eq!(private, "Open the app to review the login request.");
+        assert!(!private.contains("Jett"));
+    }
 }

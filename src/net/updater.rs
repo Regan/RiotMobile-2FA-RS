@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ use crate::version::{GITHUB_REPO, VERSION};
 
 const WAIT_PID_FLAG: &str = "--wait-pid";
 const UPDATE_TEMP_DIR_PREFIX: &str = "riotmobile2fa-update-";
+const SETUP_EXE: &str = "RiotMobile-2FA-RS-setup.exe";
+const PORTABLE_EXE: &str = "RiotMobile-2FA-RS-portable.exe";
+const APP_EXE: &str = "RiotMobile-2FA-RS.exe";
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -46,19 +51,46 @@ fn parse_version(raw: &str) -> Option<Version> {
         .then(|| Version::new(major, minor, 0))
 }
 
-/// Returns `true` if `exe_path` sits alongside an Inno Setup uninstaller (`unins000.exe`),
-/// indicating a per-user installed copy rather than a standalone portable executable.
+/// Only this app's registered executable receives installer upgrades.
 pub fn is_installed_copy(exe_path: &Path) -> bool {
-    exe_path
-        .parent()
-        .is_some_and(|dir| dir.join("unins000.exe").is_file())
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    };
+    use windows::core::w;
+    let mut buf = vec![0u16; 32768];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7A8C91E-4D3F-4E2A-9F1B-8C5E2D6A3B71}_is1"
+            ),
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || size <= 2 {
+        return false;
+    }
+    let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..size as usize / 2 - 1]));
+    matches_installation(exe_path, &dir)
+}
+
+fn matches_installation(exe: &Path, dir: &Path) -> bool {
+    let (Ok(exe), Ok(installed)) = (exe.canonicalize(), dir.join(APP_EXE).canonicalize()) else {
+        return false;
+    };
+    exe.as_os_str().eq_ignore_ascii_case(installed.as_os_str())
 }
 
 fn select_release_asset(assets: &[Value], is_installed: bool) -> Option<(String, String)> {
-    let find_asset = |predicate: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+    let find_asset = |expected: &str| -> Option<(String, String)> {
         assets.iter().find_map(|a| {
             let name = a.get("name").and_then(Value::as_str)?;
-            if predicate(&name.to_ascii_lowercase()) {
+            if name.eq_ignore_ascii_case(expected) {
                 let url = a.get("browser_download_url").and_then(Value::as_str)?;
                 Some((name.to_string(), url.to_string()))
             } else {
@@ -68,11 +100,9 @@ fn select_release_asset(assets: &[Value], is_installed: bool) -> Option<(String,
     };
 
     if is_installed {
-        find_asset(&|n| n.ends_with("-setup.exe")).or_else(|| find_asset(&|n| n.ends_with(".exe")))
+        find_asset(SETUP_EXE)
     } else {
-        find_asset(&|n| n.ends_with("-portable.exe"))
-            .or_else(|| find_asset(&|n| n.ends_with(".exe") && !n.ends_with("-setup.exe")))
-            .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
+        find_asset(PORTABLE_EXE).or_else(|| find_asset(APP_EXE))
     }
 }
 
@@ -237,8 +267,8 @@ async fn download_update_inner(
         builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 attempt.error("too many redirects")
-            } else if attempt.url().scheme() != "https" {
-                attempt.error("refusing non-HTTPS update redirect")
+            } else if validate_download_url(attempt.url().as_str()).is_err() {
+                attempt.error("unexpected update redirect")
             } else {
                 attempt.follow()
             }
@@ -256,7 +286,7 @@ async fn download_update_inner(
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir(&dir)?;
-        dir.join("RiotMobile-2FA-RS-setup.exe")
+        dir.join(SETUP_EXE)
     } else {
         let mut s = target_exe.as_os_str().to_os_string();
         s.push(format!(".{}.new", uuid::Uuid::new_v4().simple()));
@@ -447,10 +477,56 @@ fn cleanup_stale_update_dirs_in(base: &Path) {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with(UPDATE_TEMP_DIR_PREFIX) && path.is_dir() {
-            let _ = fs::remove_dir_all(path);
+        if !name
+            .strip_prefix(UPDATE_TEMP_DIR_PREFIX)
+            .is_some_and(is_update_id)
+        {
+            continue;
         }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || is_reparse_point(&meta) || !is_stale(&meta) {
+            continue;
+        }
+        // Never recurse into temp directories. Preserve unexpected contents.
+        let Ok(mut contents) = fs::read_dir(&path) else {
+            continue;
+        };
+        if let Some(first) = contents.next() {
+            let Ok(file) = first else { continue };
+            if contents.next().is_some() || !file.file_name().eq_ignore_ascii_case(SETUP_EXE) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(file.path()) else {
+                continue;
+            };
+            if !meta.is_file() || is_reparse_point(&meta) || !is_stale(&meta) {
+                continue;
+            }
+            let _ = fs::remove_file(file.path());
+        }
+        let _ = fs::remove_dir(path);
     }
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+        != 0
+}
+
+fn is_stale(meta: &fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age >= STALE_AFTER)
+}
+
+fn is_update_id(id: &str) -> bool {
+    id.len() == 32
+        && uuid::Uuid::parse_str(id).is_ok_and(|uuid| {
+            uuid.get_version_num() == 4 && uuid.get_variant() == uuid::Variant::RFC4122
+        })
 }
 
 fn cleanup_old_binaries_near(exe_path: &Path) {
@@ -469,7 +545,10 @@ fn cleanup_old_binaries_near(exe_path: &Path) {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with(&prefix) && (name.ends_with(".old") || name.ends_with(".update.bat")) {
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix == "update.bat" || suffix.strip_suffix(".old").is_some_and(is_update_id) {
             let _ = fs::remove_file(path);
         }
     }
@@ -594,11 +673,39 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"v2-binary");
 
         // Stale temp installer directories are swept while unrelated folders stay intact.
-        let stale_dir = dir.path().join("riotmobile2fa-update-abc123");
+        let stale_dir = dir.path().join(format!(
+            "{UPDATE_TEMP_DIR_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         let keep_dir = dir.path().join("unrelated-dir");
         fs::create_dir(&stale_dir).unwrap();
-        fs::write(stale_dir.join("RiotMobile-2FA-RS-setup.exe"), b"setup").unwrap();
+        let setup = stale_dir.join(SETUP_EXE);
+        fs::write(&setup, b"setup").unwrap();
         fs::create_dir(&keep_dir).unwrap();
+        cleanup_stale_update_dirs_in(dir.path());
+        assert!(setup.exists());
+        use std::os::windows::fs::OpenOptionsExt;
+        let old = std::time::SystemTime::now() - STALE_AFTER - Duration::from_secs(5);
+        let age = |p: &Path| {
+            fs::OpenOptions::new()
+                .access_mode(0x100)
+                .custom_flags(0x02000000)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        let unrelated = dir.path().join("riotmobile2fa-update-my-notes");
+        fs::create_dir(&unrelated).unwrap();
+        age(&unrelated);
+        let extra = stale_dir.join("other");
+        fs::write(&extra, b"keep").unwrap();
+        age(&setup);
+        age(&stale_dir);
+        cleanup_stale_update_dirs_in(dir.path());
+        assert!(extra.exists() && setup.exists() && unrelated.exists());
+        fs::remove_file(extra).unwrap();
+        age(&stale_dir);
         cleanup_stale_update_dirs_in(dir.path());
         assert!(!stale_dir.exists());
         assert!(keep_dir.exists());
@@ -611,7 +718,11 @@ mod tests {
         fs::write(&exe, b"exe").unwrap();
         assert!(!is_installed_copy(&exe));
         fs::write(dir.path().join("unins000.exe"), b"unins").unwrap();
-        assert!(is_installed_copy(&exe));
+        assert!(!is_installed_copy(&exe));
+        assert!(matches_installation(&exe, dir.path()));
+        let portable = dir.path().join(PORTABLE_EXE);
+        fs::write(&portable, b"portable").unwrap();
+        assert!(!matches_installation(&portable, dir.path()));
 
         let assets = vec![
             serde_json::json!({
@@ -632,6 +743,8 @@ mod tests {
             "RiotMobile-2FA-RS-portable.exe"
         );
 
+        assert!(select_release_asset(&assets[..1], false).is_none());
+        assert!(select_release_asset(&assets[1..], true).is_none());
         // Older releases only shipped a single RiotMobile-2FA-RS.exe binary.
         let legacy_assets = vec![serde_json::json!({
             "name": "RiotMobile-2FA-RS.exe",

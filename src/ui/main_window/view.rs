@@ -35,6 +35,8 @@ impl Render for DragLabel {
 
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (login_label, login_hint) = self.login.button();
+        let cancellable = matches!(self.login, super::login::LoginState::Checking(_));
         let (push_label, push_color, push_hint) = match self.fcm_status {
             FcmStatus::Connected => ("Push", theme::success(), "Connected to push notifications"),
             FcmStatus::Connecting => (
@@ -211,21 +213,17 @@ impl Render for MainWindow {
                     .child(
                         div()
                             .id("btn-add-account")
-                            .tooltip(tooltip(if self.login_busy {
-                                "Cancel the in-progress browser sign-in"
-                            } else {
-                                "Sign in to Riot in your browser to add an account"
-                            }))
+                            .tooltip(tooltip(login_hint))
                             .h(px(32.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(if self.login_busy {
+                            .bg(if cancellable {
                                 theme::danger_bg()
                             } else {
                                 theme::btn_primary_bg()
                             })
                             .border_1()
-                            .border_color(if self.login_busy {
+                            .border_color(if cancellable {
                                 theme::danger_border()
                             } else {
                                 theme::btn_primary_border()
@@ -235,14 +233,14 @@ impl Render for MainWindow {
                             .justify_center()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if self.login_busy {
+                            .text_color(if cancellable {
                                 theme::danger()
                             } else {
                                 theme::btn_primary_text()
                             })
                             .cursor_pointer()
                             .hover(|s| {
-                                if self.login_busy {
+                                if cancellable {
                                     s.border_color(theme::danger())
                                 } else {
                                     s.bg(theme::btn_primary_hover())
@@ -252,11 +250,7 @@ impl Render for MainWindow {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_add_via_login(window, cx);
                             }))
-                            .child(if self.login_busy {
-                                "Cancel login"
-                            } else {
-                                "+ Add"
-                            }),
+                            .child(login_label),
                     ),
             )
             // Optional Clock-Skew Warning Banner

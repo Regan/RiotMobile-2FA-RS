@@ -43,7 +43,6 @@ fn main() {
     riot_mobile_2fa_rs::net::ensure_tls_provider();
     set_app_user_model_id(APP_USER_MODEL_ID);
     wait_for_parent_exit_from_args();
-    cleanup_old_binaries();
 
     let force_debug = std::env::args().any(|a| a == "--debug");
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
@@ -52,7 +51,9 @@ fn main() {
     // Single-instance Windows named mutex + Named Pipe IPC
     let instance_key = default_instance_key();
     if request_quit {
-        let _ = quit_and_wait(&instance_key, Duration::from_secs(5));
+        if !quit_and_wait(&instance_key, Duration::from_secs(5)) {
+            std::process::exit(1);
+        }
         return;
     }
     let storage = AppStorage::new_default().expect("failed to resolve %APPDATA%");
@@ -61,6 +62,7 @@ fn main() {
         return;
     };
 
+    cleanup_old_binaries();
     let debug_enabled = debug_log::init(storage.debug_log_path(), force_debug);
     // Refuse to start writers when the existing vault cannot be read.
     let accounts = match storage.open_vault() {

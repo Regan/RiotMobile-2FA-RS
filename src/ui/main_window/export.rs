@@ -1,14 +1,12 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use gpui::{ClipboardItem, Context, Focusable, Window, prelude::*};
+use gpui::{Context, Focusable, Window, prelude::*};
 use zeroize::Zeroizing;
 
 use super::{AccountKey, ActiveModal, MainWindow};
-use crate::core::backup::{
-    self, BACKUP_EXTENSION, MIN_PASSPHRASE_CHARS, default_backup_filename, export_riot2fa_dir,
-};
-use crate::core::legacy_import::{default_legacy_dir, is_legacy_python_app_running};
+use crate::core::backup::{self, BACKUP_EXTENSION, MIN_PASSPHRASE_CHARS, default_backup_filename};
+use crate::core::legacy_import::is_legacy_python_app_running;
 use crate::core::share::export_account_with_options;
 use crate::platform::clipboard;
 use crate::ui::modals::{ExportModalState, ExportTab};
@@ -19,12 +17,16 @@ const CLIPBOARD_CLEAR_SECS: u64 = 30;
 impl MainWindow {
     /// Copies a secret (TOTP code, seed, share code) using Windows privacy clipboard markers
     /// and schedules an automatic hash-verified clear when `auto_clear_clipboard` is enabled.
-    pub fn copy_secret_text(&mut self, text: &str, toast: Option<&str>, cx: &mut Context<Self>) {
-        let digest = clipboard::copy_secret(self.main_hwnd, text).unwrap_or_else(|| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-            use sha2::Digest;
-            sha2::Sha256::digest(text.as_bytes()).into()
-        });
+    pub fn copy_secret_text(
+        &mut self,
+        text: &str,
+        toast: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(digest) = clipboard::copy_secret(self.main_hwnd, text) else {
+            self.show_toast("Could not copy privately. Try again.", cx);
+            return false;
+        };
         if self.settings.auto_clear_clipboard {
             self.runtime.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(CLIPBOARD_CLEAR_SECS)).await;
@@ -35,6 +37,18 @@ impl MainWindow {
         if let Some(msg) = toast {
             self.show_toast(msg, cx);
         }
+        true
+    }
+
+    pub(super) fn secret_copy_handler(
+        cx: &Context<Self>,
+    ) -> impl Fn(&str, &mut gpui::App) -> bool + use<> {
+        let owner = cx.entity().downgrade();
+        move |text, cx| {
+            owner
+                .update(cx, |view, cx| view.copy_secret_text(text, None, cx))
+                .unwrap_or(false)
+        }
     }
 
     pub fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -44,20 +58,29 @@ impl MainWindow {
         }
         self.menu_account = None;
         let weak_submit = cx.entity().downgrade();
+        let copy_pass = Self::secret_copy_handler(cx);
+        let copy_confirm = Self::secret_copy_handler(cx);
         let passphrase_input = cx.new(|cx| {
             let weak = weak_submit.clone();
             TextInput::new("Passphrase (8+ characters)", cx)
+                .with_secret_copy(copy_pass)
                 .masked()
                 .with_on_submit(move |_, win, cx| {
-                    let _ = weak.update(cx, |this, cx| this.submit_encrypted_export(win, cx));
+                    let weak = weak.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = weak.update(cx, |this, cx| this.submit_encrypted_export(win, cx));
+                    });
                 })
         });
         let confirm_input = cx.new(|cx| {
             TextInput::new("Confirm passphrase", cx)
+                .with_secret_copy(copy_confirm)
                 .masked()
                 .with_on_submit(move |_, win, cx| {
-                    let _ =
-                        weak_submit.update(cx, |this, cx| this.submit_encrypted_export(win, cx));
+                    let weak = weak_submit.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = weak.update(cx, |this, cx| this.submit_encrypted_export(win, cx));
+                    });
                 })
         });
         let focus = passphrase_input.focus_handle(cx);
@@ -236,14 +259,24 @@ impl MainWindow {
         };
 
         self.file_dialog_busy = true;
-        let start_dir = default_legacy_dir().filter(|p| p.is_dir());
         cx.spawn_in(window, async move |this, cx| {
-            let mut dialog =
-                rfd::AsyncFileDialog::new().set_title("Choose folder for Riot2FA JSON export");
-            if let Some(dir) = start_dir {
-                dialog = dialog.set_directory(dir);
+            let mut picked = rfd::AsyncFileDialog::new()
+                .set_title("Choose an empty folder for Riot2FA JSON export")
+                .pick_folder().await.map(|h| h.path().to_path_buf());
+            let existing = picked.as_deref()
+                .map(|dir| backup::existing_json_files(dir, include_fcm))
+                .transpose();
+            if let (Some(dir), Ok(Some(files))) = (&picked, &existing)
+                && !files.is_empty()
+                && rfd::AsyncMessageDialog::new()
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_title("Replace existing Riot2FA files?")
+                    .set_description(format!("Replace {} in {}? Accounts in those files will not be merged. Choose No to keep them.", files.join(", "), dir.display()))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show().await != rfd::MessageDialogResult::Yes
+            {
+                picked = None;
             }
-            let picked = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
 
             let _ = this.update_in(cx, |view, window, cx| {
                 view.file_dialog_busy = false;
@@ -251,22 +284,29 @@ impl MainWindow {
                 let Some(target_dir) = picked else {
                     return;
                 };
-                if !matches!(view.modal, Some(ActiveModal::Export(_))) {
-                    return;
-                }
+                let Some(ActiveModal::Export(state)) = view.modal.as_mut() else { return };
+                let confirmed = match existing {
+                    Ok(Some(files)) => files,
+                    Ok(None) => return,
+                    Err(err) => {
+                        state.error = Some(err.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
 
                 let fcm_bundle = if include_fcm {
                     match view.storage.load_fcm_credentials() {
                         Ok((_, Some(creds))) => {
-                            let pids = view.storage.load_persistent_ids().unwrap_or_default();
+                            let Ok(pids) = view.storage.load_persistent_ids() else {
+                                state.error = Some("Could not read push history. No files were changed.".into());
+                                cx.notify();
+                                return;
+                            };
                             Some((creds, pids))
                         }
-                        Ok((_, None)) => None,
-                        Err(_) => {
-                            if let Some(ActiveModal::Export(state)) = view.modal.as_mut() {
-                                state.error =
-                                    Some("Could not read encrypted push credentials.".into());
-                            }
+                        Ok((_, None)) | Err(_) => {
+                            state.error = Some("Could not read encrypted push credentials.".into());
                             cx.notify();
                             return;
                         }
@@ -278,7 +318,7 @@ impl MainWindow {
                 let fcm_ref = fcm_bundle
                     .as_ref()
                     .map(|(creds, pids)| (creds, pids.as_slice()));
-                match export_riot2fa_dir(&target_dir, &view.accounts, fcm_ref) {
+                match backup::export_riot2fa_confirmed(&target_dir, &view.accounts, fcm_ref, &confirmed) {
                     Ok(summary) => {
                         let mut lines = vec![format!(
                             "Exported {} account(s) to {}",
@@ -333,9 +373,13 @@ impl MainWindow {
         let current_name = account.name.clone();
         let weak = cx.entity().downgrade();
         let input = cx.new(|cx| {
-            let mut field = TextInput::new("Riot Name#TAG", cx).with_on_submit(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| this.submit_rename_account(cx));
-            });
+            let mut field =
+                TextInput::new("Riot Name#TAG", cx).with_on_submit(move |_, win, cx| {
+                    let weak = weak.clone();
+                    win.defer(cx, move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| this.submit_rename_account(cx));
+                    });
+                });
             field.set_value(&current_name, cx);
             field.select_all(cx);
             field
@@ -411,7 +455,7 @@ impl MainWindow {
     }
 
     pub(super) fn should_keep_open_on_focus_loss(&self) -> bool {
-        self.login_busy
+        self.login.busy()
             || self.qr_busy
             || self.file_dialog_busy
             || !self.window_visible.load(Ordering::Relaxed)

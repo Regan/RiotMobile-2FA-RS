@@ -1,11 +1,15 @@
-use std::collections::HashSet;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use super::accounts::{AccountKey, Snapshot};
 use super::push::{PushError, register_device};
 use super::session::access_token;
 use crate::core::models::Account;
+use crate::core::storage::AppStorage;
 use crate::net::fcm::FcmServiceHandle;
 use crate::net::login_cdp::capture_riot_login;
 use crate::net::riot_api::{
@@ -36,11 +40,17 @@ pub(crate) enum LoginError {
     Request(#[from] anyhow::Error),
 }
 
+pub(crate) struct PreparedLogin {
+    key: Option<AccountKey>,
+    account: Account,
+    cookies: HashMap<String, String>,
+    csrf: String,
+}
+
 pub(crate) struct LoginResult {
     pub key: Option<AccountKey>,
     pub account: Account,
-    pub verification_failed: bool,
-    pub push: Result<(), PushError>,
+    pub staged: bool,
 }
 
 fn check_identity(
@@ -68,17 +78,20 @@ fn check_identity(
     Ok(())
 }
 
-pub(crate) async fn login(
+pub(crate) async fn prepare_login(
     api: RiotApiClient,
-    fcm: FcmServiceHandle,
     browser: Option<String>,
     target: Option<Snapshot>,
     saved: HashSet<String>,
     cancelled: Arc<AtomicBool>,
-) -> Result<LoginResult, LoginError> {
-    let session = capture_riot_login(browser.as_deref(), cancelled, Duration::from_secs(600))
-        .await?
-        .ok_or(LoginError::Cancelled)?;
+) -> Result<PreparedLogin, LoginError> {
+    let session = capture_riot_login(
+        browser.as_deref(),
+        cancelled.clone(),
+        Duration::from_secs(600),
+    )
+    .await?
+    .ok_or(LoginError::Cancelled)?;
     if session.cookies.is_empty() {
         return Err(LoginError::MissingSession);
     }
@@ -89,6 +102,9 @@ pub(crate) async fn login(
             .filter(|s| !s.is_empty())
             .ok_or(LoginError::MissingSession)?,
     };
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LoginError::Cancelled);
+    }
     let (name, id) = match api.fetch_account_user(&session.cookies, &csrf).await {
         Ok(user) => (riot_id_from_user(&user), puuid_from_user(&user)),
         Err(_) => ("Unknown".into(), None),
@@ -112,13 +128,14 @@ pub(crate) async fn login(
             (Some(key), account)
         }
         None => {
-            if let Ok(factors) = api.fetch_mfa_factors(&session.cookies, &csrf).await
-                && !is_email_mfa_enabled(&factors)
-            {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(LoginError::Cancelled);
+            }
+            let factors = api.fetch_mfa_factors(&session.cookies, &csrf).await?;
+            if !is_email_mfa_enabled(&factors) {
                 return Err(LoginError::EmailMfaRequired);
             }
-            let seed = api.enable_mfa(&session.cookies, &csrf).await?;
-            (None, Account::new(name, seed))
+            (None, Account::new(name, ""))
         }
     };
 
@@ -127,8 +144,51 @@ pub(crate) async fn login(
     account.sso_expires = session.sso_expires;
     // Never fall back to the previous browser session.
     account.access_token = None;
+    Ok(PreparedLogin {
+        key,
+        account,
+        cookies: session.cookies,
+        csrf,
+    })
+}
+
+impl PreparedLogin {
+    // The UI has accepted the result and disabled cancellation at this point.
+    pub(crate) async fn commit(
+        self,
+        api: RiotApiClient,
+        storage: AppStorage,
+    ) -> Result<LoginResult, LoginError> {
+        let Self {
+            key,
+            mut account,
+            cookies,
+            csrf,
+        } = self;
+        let mut staged = false;
+        if key.is_none() {
+            account.seed = api.enable_mfa(&cookies, &csrf).await?;
+            // Even if staging fails, hand the original back for a direct vault write and retry.
+            staged = storage.stage_enrollment(&account).is_ok();
+        }
+        Ok(LoginResult {
+            key,
+            account,
+            staged,
+        })
+    }
+}
+
+/// Only called with a snapshot of an account already committed to the vault.
+pub(crate) async fn finish_login(
+    api: RiotApiClient,
+    fcm: FcmServiceHandle,
+    snapshot: Snapshot,
+    verify: bool,
+) -> (Snapshot, bool, Result<(), PushError>) {
+    let Snapshot { key, mut account } = snapshot;
     let token = access_token(&api, &mut account).await.map(|t| t.to_owned());
-    let verification_failed = if key.is_none() {
+    let verification_failed = if verify {
         match &token {
             Ok(token) => api.verify_mfa(token, &account.seed).await.is_err(),
             Err(_) => true,
@@ -144,12 +204,7 @@ pub(crate) async fn login(
             None => Err(PushError::NotReady),
         },
     };
-    Ok(LoginResult {
-        key,
-        account,
-        verification_failed,
-        push,
-    })
+    (Snapshot { key, account }, verification_failed, push)
 }
 
 #[cfg(test)]

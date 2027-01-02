@@ -25,7 +25,7 @@ const CF_UNICODETEXT: u32 = 13;
 
 /// Copies `text` to the Windows clipboard with `owner` as clipboard owner and attaches
 /// Microsoft's privacy markers (`CanIncludeInClipboardHistory = 0`,
-/// `CanUploadClipboardContent = 0`, `ExcludeClipboardContentFromMonitorProcessing = 1`).
+/// `CanUploadToCloudClipboard = 0`, `ExcludeClipboardContentFromMonitorProcessing = 1`).
 /// Returns the SHA-256 digest of `text` on success so callers can later clear only if unchanged.
 pub fn copy_secret(owner: Option<HWND>, text: &str) -> Option<[u8; 32]> {
     let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
@@ -38,6 +38,11 @@ pub fn copy_secret(owner: Option<HWND>, text: &str) -> Option<[u8; 32]> {
         let ok = (|| -> Option<()> {
             EmptyClipboard().ok()?;
 
+            // Never publish text unless Windows accepted the privacy formats.
+            set_dword_marker("ExcludeClipboardContentFromMonitorProcessing", 1)?;
+            set_dword_marker("CanIncludeInClipboardHistory", 0)?;
+            set_dword_marker("CanUploadToCloudClipboard", 0)?;
+
             let byte_len = wide.len() * std::mem::size_of::<u16>();
             let text_mem = alloc_hglobal_bytes(std::slice::from_raw_parts(
                 wide.as_ptr().cast::<u8>(),
@@ -47,11 +52,6 @@ pub fn copy_secret(owner: Option<HWND>, text: &str) -> Option<[u8; 32]> {
                 let _ = GlobalFree(Some(text_mem));
                 return None;
             }
-
-            // Exclude from Windows Clipboard History (Win+V), Cloud Sync, and clipboard monitors.
-            set_dword_marker("CanIncludeInClipboardHistory", 0);
-            set_dword_marker("CanUploadClipboardContent", 0);
-            set_dword_marker("ExcludeClipboardContentFromMonitorProcessing", 1);
 
             Some(())
         })()
@@ -131,18 +131,19 @@ unsafe fn alloc_hglobal_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
     Some(hglobal)
 }
 
-unsafe fn set_dword_marker(format_name: &str, value: u32) {
+unsafe fn set_dword_marker(format_name: &str, value: u32) -> Option<()> {
     let name = HSTRING::from(format_name);
     let fmt = unsafe { RegisterClipboardFormatW(&name) };
     if fmt == 0 {
-        return;
+        return None;
     }
     let bytes = value.to_ne_bytes();
-    if let Some(mem) = unsafe { alloc_hglobal_bytes(&bytes) }
-        && unsafe { SetClipboardData(fmt, Some(HANDLE(mem.0))) }.is_err()
-    {
+    let mem = unsafe { alloc_hglobal_bytes(&bytes) }?;
+    if unsafe { SetClipboardData(fmt, Some(HANDLE(mem.0))) }.is_err() {
         let _ = unsafe { GlobalFree(Some(mem)) };
+        return None;
     }
+    Some(())
 }
 
 #[cfg(test)]

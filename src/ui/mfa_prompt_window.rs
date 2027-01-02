@@ -110,6 +110,12 @@ impl MfaPromptWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        // Keep the result receiver alive while Riot is processing a response,
+        // including when Windows sends a native close request (Alt+F4).
+        let prompt = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            prompt.upgrade().is_none_or(|view| !view.read(cx).busy)
+        });
 
         let time_text = format_attempted_time(push.attempted_at);
         let remaining_secs = compute_remaining_secs(push.attempted_at);
@@ -276,6 +282,9 @@ impl MfaPromptWindow {
     }
 
     fn dismiss(&mut self, window: &mut Window) {
+        if self.busy {
+            return;
+        }
         if !self.outcome_sent {
             self.outcome_sent = true;
             let _ = self.finished_tx.try_send(PromptFinishedEvent::Dismissed {
@@ -380,16 +389,17 @@ impl Render for MfaPromptWindow {
                     .child(
                         div()
                             .id("mfa-close")
-                            .tooltip(tooltip("Dismiss without answering the request"))
+                            .tooltip(tooltip(if self.busy { "Waiting for the response" } else { "Dismiss without answering the request" }))
                             .mr(px(8.0))
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .text_xs()
                             .text_color(theme::muted())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
-                            .on_click(cx.listener(|this, _, window, _| this.dismiss(window)))
+                            .when(!self.busy, |el| el.cursor_pointer()
+                                .hover(|s| s.bg(theme::card_hover()).text_color(theme::text()))
+                                .on_click(cx.listener(|this, _, window, _| this.dismiss(window))))
+                            .when(self.busy, |el| el.opacity(0.4))
                             .child("✕"),
                     ),
             )
@@ -620,5 +630,76 @@ mod tests {
             format_attempted_time(Some(evening.timestamp_millis())),
             "6:42:01 PM"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop with a graphics device"]
+    fn busy_prompt_ignores_esc_and_close_until_finished() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let api = RiotApiClient::new().unwrap();
+        let (tx, rx) = async_channel::bounded(4);
+        let mut push = MfaPushPayload::from_json_map(serde_json::Map::new());
+        push.suuid = Some("suuid-busy-test".into());
+        push.cluster = Some("na".into());
+        push.puuid = Some("puuid-1".into());
+        let account = Account::new("Jett#NA1", "JBSWY3DPEHPK3PXP");
+
+        gpui_platform::application().run(move |cx| {
+            let rt_handle = runtime.handle().clone();
+            let open = cx.open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        MfaPromptWindow::new(push, account, api, rt_handle, tx, false, window, cx)
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let handle = open.await.unwrap();
+                let esc = gpui::PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: gpui::Keystroke {
+                        modifiers: gpui::Modifiers::default(),
+                        key: "escape".to_string(),
+                        key_char: None,
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+
+                cx.update_window(handle.into(), |root, w, cx| {
+                    let view = root.downcast::<MfaPromptWindow>().unwrap();
+                    view.update(cx, |this, _| this.busy = true);
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    w.dispatch_event(esc.clone(), cx);
+                    view.update(cx, |this, _| this.dismiss(w));
+                    assert!(
+                        rx.try_recv().is_err(),
+                        "Esc and dismiss must not emit Dismissed while busy"
+                    );
+
+                    view.update(cx, |this, _| this.busy = false);
+                    w.dispatch_event(esc, cx);
+                })
+                .unwrap();
+
+                let event = rx.try_recv().expect("Esc should dismiss once not busy");
+                assert!(matches!(
+                    event,
+                    PromptFinishedEvent::Dismissed {
+                        suuid: Some(ref s),
+                        ..
+                    } if s == "suuid-busy-test"
+                ));
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }

@@ -336,14 +336,14 @@ mod tests {
         first.account.puuid = Some("same".into());
         let key = book.update(first).unwrap();
         let untouched = book.key(1);
-        let mut replacement = Account::new("replacement", "C");
+        let mut replacement = Account::new("replacement", "CA");
         replacement.puuid = Some("same".into());
         let mut plan = plan_import(&book, &[replacement]);
         plan[0].action = ImportAction::Replace;
         book.import(book.generation(), &plan).unwrap();
         assert!(!book.contains_id(key.id));
         assert!(matches!(book.remove(key), Err(EditError::Stale)));
-        assert_eq!(book[0].seed, "C");
+        assert_eq!(book[0].seed, "CA");
         assert!(book.current(untouched));
     }
 }

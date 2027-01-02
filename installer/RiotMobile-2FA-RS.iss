@@ -59,36 +59,65 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; AppUserModel
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; AppUserModelID: "{#AppUserModelId}"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExeName}"" --minimized"; Tasks: autostart; Check: WriteStartupEntry
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\{#AppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
-procedure StopRunningInstance();
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7A8C91E-4D3F-4E2A-9F1B-8C5E2D6A3B71}_is1';
+  CloseMessage = 'Finish saving any pending Riot account, then quit {#AppName} from the tray and retry.';
+var
+  ExistingInstall: Boolean;
+  OtherStartupCommand: String;
+
+function InitializeSetup: Boolean;
+begin
+  ExistingInstall := RegKeyExists(HKCU, UninstallKey);
+  Result := True;
+end;
+
+function WriteStartupEntry: Boolean;
+begin
+  Result := not (WizardSilent and ExistingInstall);
+end;
+
+function IsInstalledCommand(Command: String): Boolean;
+begin
+  Result := CompareText(Trim(Command), ExpandConstant('"{app}\{#AppExeName}" --minimized')) = 0;
+end;
+
+function StopRunningInstance: Boolean;
 var
   ExePath: String;
   ResultCode: Integer;
 begin
   ExePath := ExpandConstant('{app}\{#AppExeName}');
+  Result := True;
   if FileExists(ExePath) then
   begin
-    Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Result := Exec(ExePath, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if Result then
+      Result := ResultCode = 0;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningInstance();
   Result := '';
+  if not StopRunningInstance then
+    Result := CloseMessage;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    StopRunningInstance();
+    if not StopRunningInstance then
+      SuppressibleMsgBox(CloseMessage, mbInformation, MB_OK, IDOK);
   end;
 end;
 
@@ -99,15 +128,25 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    StopRunningInstance();
+    if not StopRunningInstance then
+    begin
+      SuppressibleMsgBox(CloseMessage, mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    { Older uninstall logs may still contain an unconditional Run-value deletion. }
+    if RegQueryStringValue(HKCU, RunKey, '{#AppName}', RunValue) then
+      if not IsInstalledCommand(RunValue) then
+        OtherStartupCommand := RunValue;
   end
   else if CurUninstallStep = usPostUninstall then
   begin
-    if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}', RunValue) then
+    if RegQueryStringValue(HKCU, RunKey, '{#AppName}', RunValue) then
     begin
-      if Pos(LowerCase(ExpandConstant('{app}')), LowerCase(RunValue)) > 0 then
-        RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
-    end;
+      if IsInstalledCommand(RunValue) then
+        RegDeleteValue(HKCU, RunKey, '{#AppName}');
+    end
+    else if OtherStartupCommand <> '' then
+      RegWriteStringValue(HKCU, RunKey, '{#AppName}', OtherStartupCommand);
 
     VaultDir := ExpandConstant('{userappdata}\{#AppName}');
     if (not UninstallSilent) and DirExists(VaultDir) then

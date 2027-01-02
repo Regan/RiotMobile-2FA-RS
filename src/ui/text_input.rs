@@ -13,6 +13,7 @@ mod scroll_tests;
 use buffer::{Buffer, Direction};
 
 type InputCallback = Box<dyn Fn(&str, &mut Window, &mut gpui::App)>;
+type SecretCopy = Box<dyn Fn(&str, &mut gpui::App) -> bool>;
 
 const MASK_BULLET: &str = "•";
 
@@ -32,6 +33,7 @@ pub struct TextInput {
     min_height: Pixels,
     on_change: Option<InputCallback>,
     on_submit: Option<InputCallback>,
+    secret_copy: Option<SecretCopy>,
 }
 
 impl TextInput {
@@ -51,6 +53,7 @@ impl TextInput {
             min_height: px(32.0),
             on_change: None,
             on_submit: None,
+            secret_copy: None,
         }
     }
 
@@ -63,6 +66,14 @@ impl TextInput {
 
     pub fn masked(mut self) -> Self {
         self.masked = true;
+        self
+    }
+
+    pub(super) fn with_secret_copy(
+        mut self,
+        copy: impl Fn(&str, &mut gpui::App) -> bool + 'static,
+    ) -> Self {
+        self.secret_copy = Some(Box::new(copy));
         self
     }
 
@@ -239,8 +250,15 @@ impl TextInput {
                 if !self.is_concealed() {
                     let selected = self.buffer.selected_text();
                     if !selected.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
-                        if ks.key.eq_ignore_ascii_case("x") {
+                        let copied = if let Some(copy) = &self.secret_copy {
+                            copy(selected, cx)
+                        } else if self.masked {
+                            false
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
+                            true
+                        };
+                        if copied && ks.key.eq_ignore_ascii_case("x") {
                             changed = self.buffer.delete(Direction::Left, false);
                         }
                     }

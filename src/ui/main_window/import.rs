@@ -19,22 +19,35 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.login_busy {
+        if self.login.busy() {
             self.show_toast("Finish browser sign-in before importing accounts.", cx);
             return;
         }
         self.menu_account = None;
         let weak = cx.entity().downgrade();
+        let copy_pass = Self::secret_copy_handler(cx);
+        let copy_share = Self::secret_copy_handler(cx);
+        let copy_seed = Self::secret_copy_handler(cx);
         let backup_passphrase_input = cx.new(|cx| {
             TextInput::new("Enter backup passphrase", cx)
+                .with_secret_copy(copy_pass)
                 .masked()
                 .with_on_submit(move |_, win, cx| {
-                    let _ = weak.update(cx, |this, cx| this.unlock_encrypted_backup(win, cx));
+                    let weak = weak.clone();
+                    win.defer(cx, move |win, cx| {
+                        let _ = weak.update(cx, |this, cx| this.unlock_encrypted_backup(win, cx));
+                    });
                 })
         });
-        let share_code_input = cx.new(|cx| TextInput::new("RIOT2FA1-...", cx).multiline(px(96.0)));
+        let share_code_input = cx.new(|cx| {
+            TextInput::new("RIOT2FA1-...", cx)
+                .with_secret_copy(copy_share)
+                .multiline(px(96.0))
+        });
         let manual_name_input = cx.new(|cx| TextInput::new("Riot Name#TAG", cx));
-        let manual_seed_input = cx.new(|cx| TextInput::new("JBSWY3DP... or otpauth://...", cx));
+        let manual_seed_input = cx.new(|cx| {
+            TextInput::new("JBSWY3DP... or otpauth://...", cx).with_secret_copy(copy_seed)
+        });
 
         let default_dir = default_legacy_dir();
         let mut state = ImportModalState {

@@ -22,9 +22,22 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Check release tag, commit and package version
+        id: release
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_EVENT_NAME -eq 'push') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          $version = & ./.github/scripts/release-version.ps1 -Tag $tag
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -38,30 +51,11 @@ jobs:
       - name: Package portable binary, Windows installer, and SHA-256 checksums
         shell: pwsh
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          GITHUB_REF: ${{ github.ref }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          APP_VERSION: ${{ steps.release.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $rawTag = if ($env:INPUT_TAG) {
-            $env:INPUT_TAG
-          } elseif ($env:GITHUB_REF -like 'refs/tags/*') {
-            $env:GITHUB_REF_NAME
-          } else {
-            ''
-          }
-
-          if ([string]::IsNullOrWhiteSpace($rawTag)) {
-            $cargo = Get-Content Cargo.toml -Raw
-            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
-              $appVersion = $Matches[1]
-            } else {
-              throw "Could not determine version from Cargo.toml"
-            }
-          } else {
-            $appVersion = $rawTag.TrimStart('v', 'V')
-          }
+          $appVersion = $env:APP_VERSION
 
           $baseVer = ($appVersion -split '[-+]')[0]
           $parts = $baseVer.Split('.')
@@ -118,14 +112,14 @@ jobs:
             dist/RiotMobile-2FA-RS-portable.exe.sha256
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: steps.release.outputs.tag != ''
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: RiotMobile-2FA-RS ${{ inputs.tag || github.ref_name }}
-          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
+          tag_name: ${{ steps.release.outputs.tag }}
+          name: RiotMobile-2FA-RS ${{ steps.release.outputs.tag }}
+          prerelease: ${{ contains(steps.release.outputs.tag, '-') }}
           generate_release_notes: true
-          body_path: ${{ hashFiles(format('.github/releases/{0}.md', inputs.tag || github.ref_name)) && format('.github/releases/{0}.md', inputs.tag || github.ref_name) || '' }}
+          body_path: ${{ hashFiles(format('.github/releases/{0}.md', steps.release.outputs.tag)) && format('.github/releases/{0}.md', steps.release.outputs.tag) || '' }}
           files: |
             dist/RiotMobile-2FA-RS-setup.exe
             dist/RiotMobile-2FA-RS-setup.exe.sha256

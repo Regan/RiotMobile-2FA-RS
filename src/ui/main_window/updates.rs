@@ -111,6 +111,14 @@ impl MainWindow {
                 if !Arc::ptr_eq(&active.cancel_flag, &cancel) {
                     return;
                 }
+                if view.login.prevents_exit() {
+                    view.warn(
+                        "Update paused",
+                        "Finish saving your new account, then check for updates again.",
+                        cx,
+                    );
+                    return;
+                }
                 let result = match result {
                     Ok(res) => res.and_then(|update| update.launch(launch_swap)),
                     Err(_) => {

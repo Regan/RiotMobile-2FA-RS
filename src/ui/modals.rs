@@ -326,8 +326,9 @@ fn render_share_modal(
                         "share-copy-btn",
                         if copied { "Copied ✓" } else { "Copy code" },
                         cx.listener(move |this, _, _, cx| {
-                            this.copy_secret_text(&code_copy, None, cx);
-                            this.mark_modal_copied(cx);
+                            if this.copy_secret_text(&code_copy, None, cx) {
+                                this.mark_modal_copied(cx);
+                            }
                         }),
                     ))
                     .child(primary_btn(
@@ -380,8 +381,9 @@ fn render_view_seed_modal(
                         "seed-copy-btn",
                         if copied { "Copied ✓" } else { "Copy seed" },
                         cx.listener(move |this, _, _, cx| {
-                            this.copy_secret_text(&seed_copy, None, cx);
-                            this.mark_modal_copied(cx);
+                            if this.copy_secret_text(&seed_copy, None, cx) {
+                                this.mark_modal_copied(cx);
+                            }
                         }),
                     ))
                     .child(primary_btn(
@@ -1612,7 +1614,11 @@ fn render_update_modal(state: &UpdateModalState, cx: &mut Context<MainWindow>) -
                     .when(!state.downloading, |el| {
                         el.child(primary_btn(
                             "upd-now",
-                            "Update now",
+                            if state.info.asset_url.is_some() {
+                                "Update now"
+                            } else {
+                                "View release"
+                            },
                             cx.listener(|this, _, window, cx| {
                                 this.begin_update_download(window, cx)
                             }),

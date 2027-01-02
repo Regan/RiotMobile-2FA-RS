@@ -48,6 +48,8 @@ pub enum BackupError {
     DecryptFailed,
     #[error("Failed to encrypt the backup.")]
     EncryptFailed,
+    #[error("The encrypted backup exceeds 10 MiB. Try exporting without Riot sessions.")]
+    TooLarge,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,7 +214,16 @@ fn export_encrypted_backup_with_kdf(
         .map_err(|_| BackupError::EncryptFailed)?;
 
     envelope.ciphertext = STANDARD.encode(ciphertext);
-    serde_json::to_vec_pretty(&envelope).map_err(|_| BackupError::EncryptFailed)
+    let bytes = serde_json::to_vec_pretty(&envelope).map_err(|_| BackupError::EncryptFailed)?;
+    check_backup_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
+
+fn check_backup_size(len: u64) -> Result<(), BackupError> {
+    if len > MAX_BACKUP_FILE_BYTES {
+        return Err(BackupError::TooLarge);
+    }
+    Ok(())
 }
 
 /// Checks cheaply whether raw bytes look like an encrypted `.r2fabak` envelope.
@@ -246,9 +257,7 @@ pub fn is_encrypted_backup_file(path: &Path) -> bool {
 
 /// Decrypts and authenticates a `.r2fabak` byte payload with `passphrase`.
 pub fn decrypt_encrypted_backup(raw: &[u8], passphrase: &str) -> Result<Vec<Account>, BackupError> {
-    if raw.len() as u64 > MAX_BACKUP_FILE_BYTES {
-        return Err(BackupError::Io("file exceeds maximum backup size".into()));
-    }
+    check_backup_size(raw.len() as u64)?;
     let envelope: EncryptedBackupEnvelope =
         serde_json::from_slice(raw).map_err(|_| BackupError::InvalidFormat)?;
     if envelope.format != BACKUP_FORMAT {
@@ -327,9 +336,7 @@ pub fn read_encrypted_backup_file(
     passphrase: &str,
 ) -> Result<Vec<Account>, BackupError> {
     let meta = fs::metadata(path).map_err(|e| BackupError::Io(e.to_string()))?;
-    if meta.len() > MAX_BACKUP_FILE_BYTES {
-        return Err(BackupError::Io("backup file is too large".into()));
-    }
+    check_backup_size(meta.len())?;
     let raw = fs::read(path).map_err(|e| BackupError::Io(e.to_string()))?;
     decrypt_encrypted_backup(&raw, passphrase)
 }
@@ -348,24 +355,112 @@ pub fn export_riot2fa_dir(
     accounts: &[Account],
     fcm: Option<(&FcmCredentials, &[String])>,
 ) -> anyhow::Result<Riot2faExportSummary> {
-    let accounts_path = dir.join("accounts.json");
-    let accounts_json = Zeroizing::new(serde_json::to_vec_pretty(accounts)?);
-    atomic_write(&accounts_path, &accounts_json)?;
+    export_riot2fa_confirmed(dir, accounts, fcm, &[])
+}
 
-    let mut exported_fcm = false;
+const JSON_FILES: [&str; 3] = [
+    "accounts.json",
+    "fcm_credentials.json",
+    "fcm_persistent_ids.json",
+];
+
+pub(crate) fn existing_json_files(
+    dir: &Path,
+    include_fcm: bool,
+) -> anyhow::Result<Vec<&'static str>> {
+    let mut existing = Vec::new();
+    for &name in &JSON_FILES[..if include_fcm { 3 } else { 1 }] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    meta.is_file() && !meta.permissions().readonly(),
+                    "{name} is not a writable regular file. Choose another folder."
+                );
+                existing.push(name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(existing)
+}
+
+// On Windows std::fs::rename replaces an existing file. A file appearing after
+// the confirmation must never be silently overwritten, even during rollback.
+fn move_without_replacing(from: &Path, to: &Path) -> anyhow::Result<()> {
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+    use windows::core::HSTRING;
+    unsafe { MoveFileW(&HSTRING::from(from), &HSTRING::from(to))? };
+    Ok(())
+}
+
+pub(crate) fn export_riot2fa_confirmed(
+    dir: &Path,
+    accounts: &[Account],
+    fcm: Option<(&FcmCredentials, &[String])>,
+    confirmed: &[&str],
+) -> anyhow::Result<Riot2faExportSummary> {
+    fs::create_dir_all(dir)?;
+    let existing = existing_json_files(dir, fcm.is_some())?;
+    anyhow::ensure!(
+        existing == confirmed,
+        "Destination changed or files already exist. Review the folder and retry."
+    );
+    let stage = tempfile::Builder::new()
+        .prefix(".riot2fa-export-")
+        .tempdir_in(dir)?;
+    let write =
+        |name: &str, data: Vec<u8>| atomic_write(&stage.path().join(name), &Zeroizing::new(data));
+    write(JSON_FILES[0], serde_json::to_vec_pretty(accounts)?)?;
+
     if let Some((creds, pids)) = fcm {
-        let creds_json = Zeroizing::new(serde_json::to_vec_pretty(creds)?);
-        atomic_write(&dir.join("fcm_credentials.json"), &creds_json)?;
-
+        write(JSON_FILES[1], serde_json::to_vec_pretty(creds)?)?;
         let start = pids.len().saturating_sub(MAX_PERSISTENT_IDS);
-        let pids_json = serde_json::to_vec(&pids[start..])?;
-        atomic_write(&dir.join("fcm_persistent_ids.json"), &pids_json)?;
-        exported_fcm = true;
+        write(JSON_FILES[2], serde_json::to_vec(&pids[start..])?)?;
     }
 
+    let names = &JSON_FILES[..if fcm.is_some() { 3 } else { 1 }];
+    let mut originals = Vec::new();
+    let mut published = Vec::new();
+    let result = (|| -> anyhow::Result<()> {
+        for name in existing {
+            let original = stage.path().join(format!("{name}.original"));
+            move_without_replacing(&dir.join(name), &original)?;
+            originals.push((original, dir.join(name)));
+        }
+        for name in names {
+            let target = dir.join(name);
+            move_without_replacing(&stage.path().join(name), &target)?;
+            published.push(target);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut restored = true;
+        for path in published {
+            restored &= fs::remove_file(path).is_ok();
+        }
+        for (original, target) in originals {
+            restored &= move_without_replacing(&original, &target).is_ok();
+        }
+        if !restored {
+            anyhow::bail!(
+                "Export interrupted. Recover the original files from {} and remove the unencrypted temporary files.",
+                stage.keep().display()
+            );
+        }
+        return Err(error);
+    }
+    let stage_path = stage.path().to_path_buf();
+    if stage.close().is_err() {
+        anyhow::bail!(
+            "Files exported. Remove the unencrypted originals in {}.",
+            stage_path.display()
+        );
+    }
     Ok(Riot2faExportSummary {
-        accounts_path,
-        exported_fcm,
+        accounts_path: dir.join(JSON_FILES[0]),
+        exported_fcm: fcm.is_some(),
         account_count: accounts.len(),
     })
 }
@@ -468,15 +563,59 @@ mod tests {
     }
 
     #[test]
+    fn oversized_backup_cannot_replace_a_restorable_file() {
+        assert!(check_backup_size(MAX_BACKUP_FILE_BYTES).is_ok());
+        assert!(check_backup_size(MAX_BACKUP_FILE_BYTES + 1).is_err());
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("saved.r2fabak");
+        fs::write(&path, b"previous").unwrap();
+        let mut accounts = sample_accounts();
+        accounts[0]
+            .extra
+            .insert("data".into(), "x".repeat(8 * 1024 * 1024).into());
+        assert!(matches!(
+            write_encrypted_backup(&path, &accounts, "test passphrase", false),
+            Err(BackupError::TooLarge)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn json_overwrite_needs_confirmation_and_rolls_back_if_second_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TempDir::new().unwrap();
+        let first = dir.path().join(JSON_FILES[0]);
+        let second = dir.path().join(JSON_FILES[1]);
+        let accounts = sample_accounts();
+        fs::write(&first, b"original").unwrap();
+        assert!(export_riot2fa_dir(dir.path(), &accounts, None).is_err());
+        assert_eq!(fs::read(&first).unwrap(), b"original");
+        fs::write(&second, b"second").unwrap();
+        let creds = test_credentials();
+        let bundle = Some((&creds, &[][..]));
+        assert!(export_riot2fa_confirmed(dir.path(), &accounts, bundle, &JSON_FILES[..1]).is_err());
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&second)
+            .unwrap();
+        assert!(export_riot2fa_confirmed(dir.path(), &accounts, bundle, &JSON_FILES[..2]).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&first).unwrap(), b"original");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        export_riot2fa_confirmed(dir.path(), &accounts, bundle, &JSON_FILES[..2]).unwrap();
+        assert_eq!(
+            inspect_legacy_source(dir.path()).unwrap().accounts,
+            accounts
+        );
+    }
+
+    #[test]
     fn riot2fa_json_export_round_trips_through_legacy_inspector() {
         let dir = TempDir::new().unwrap();
         let accounts = sample_accounts();
-        let creds: FcmCredentials = serde_json::from_value(serde_json::json!({
-            "gcm": {"token":"t", "app_id":"a", "android_id":"1", "security_token":"2"},
-            "keys": {"public":"pub", "private":"priv", "secret":"sec"},
-            "fcm": {"registration":{"token":"fcm-tok"}}
-        }))
-        .unwrap();
+        let creds = test_credentials();
         let pids = vec!["pid-1".to_string(), "pid-2".to_string()];
 
         let summary = export_riot2fa_dir(dir.path(), &accounts, Some((&creds, &pids))).unwrap();
@@ -487,5 +626,14 @@ mod tests {
         assert_eq!(inspected.accounts, accounts);
         assert_eq!(inspected.fcm_credentials.unwrap().fcm_token(), "fcm-tok");
         assert_eq!(inspected.persistent_ids, pids);
+    }
+
+    fn test_credentials() -> FcmCredentials {
+        serde_json::from_value(serde_json::json!({
+            "gcm": {"token":"t", "app_id":"a", "android_id":"1", "security_token":"2"},
+            "keys": {"public":"pub", "private":"priv", "secret":"sec"},
+            "fcm": {"registration":{"token":"fcm-tok"}}
+        }))
+        .unwrap()
     }
 }

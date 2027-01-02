@@ -7,6 +7,7 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
 use windows::core::HSTRING;
 
+use crate::core::auth_totp::decode_seed;
 use crate::core::models::{Account, FcmCredentials};
 
 /// Default data directory used by `Askin242/RiotGames-Mobile-2FA-Bypass`.
@@ -211,7 +212,7 @@ impl ImportApplySummary {
             parts.push(format!("replaced {}", self.replaced));
         }
         if self.skipped > 0 {
-            parts.push(format!("skipped {} duplicate(s)", self.skipped));
+            parts.push(format!("skipped {}", self.skipped));
         }
         if parts.is_empty() {
             "No changes applied".to_string()
@@ -233,10 +234,15 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
 
     let mut seen_ids = HashSet::new();
     for inc in incoming {
-        let norm_seed = inc.normalized_seed();
-        if norm_seed.is_empty() {
+        if decode_seed(&inc.seed).is_err() {
+            rows.push(ImportPlanRow {
+                incoming: inc.clone(),
+                kind: ImportMatchKind::Blocked("Invalid Base32 seed"),
+                action: ImportAction::Skip,
+            });
             continue;
         }
+        let norm_seed = inc.normalized_seed();
         let seed_match = existing
             .iter()
             .position(|e| e.normalized_seed() == norm_seed);
@@ -391,7 +397,9 @@ pub fn apply_import_plan(
     let mut summary = ImportApplySummary::default();
 
     for row in plan {
-        if !ImportAction::available_for(&row.kind).contains(&row.action) {
+        if !ImportAction::available_for(&row.kind).contains(&row.action)
+            || (row.action != ImportAction::Skip && decode_seed(&row.incoming.seed).is_err())
+        {
             summary.skipped += 1;
             continue;
         }
@@ -466,7 +474,7 @@ mod tests {
         let incoming = [
             full_acct("first", "AA", "id", 100),
             full_acct("repeat", "a-a=", "id", 110),
-            full_acct("other", "BB", "id", 200),
+            full_acct("other", "BA", "id", 200),
         ];
         let mut plan = plan_import(&[], &incoming);
         assert!(matches!(plan[1].kind, ImportMatchKind::Blocked(_)));
@@ -482,16 +490,45 @@ mod tests {
     fn conflicting_identity_cannot_merge_session_or_claim_another_card() {
         let existing = [
             full_acct("one", "AA", "id", 100),
-            Account::new("manual", "BB"),
+            Account::new("manual", "BA"),
         ];
         for inc in [
             full_acct("bad", "AA", "other", 300),
-            full_acct("bad", "BB", "id", 300),
+            full_acct("bad", "BA", "id", 300),
         ] {
             let plan = plan_import(&existing, &[inc]);
             assert!(matches!(plan[0].kind, ImportMatchKind::Blocked(_)));
             assert_eq!(apply_import_plan(&existing, &plan).0, existing);
         }
+    }
+
+    #[test]
+    fn invalid_seeds_cannot_be_added_or_replace_an_account() {
+        let existing = [full_acct("saved", "MZXW6YTB", "id", 100)];
+        let invalid = full_acct("bad", "INVALID!", "id", 200);
+        let shared = crate::core::share::export_account(&invalid).unwrap();
+        let shared = crate::core::share::import_account(&shared).unwrap();
+        let batch = [
+            shared,
+            Account::new("blank", "-="),
+            Account::new("new", "!"),
+        ];
+        let plan = plan_import(&existing, &batch);
+        for row in &plan {
+            assert!(matches!(row.kind, ImportMatchKind::Blocked(_)));
+            assert_eq!(
+                ImportAction::available_for(&row.kind),
+                &[ImportAction::Skip]
+            );
+            assert_eq!(row.summary_detail(), "Invalid Base32 seed");
+        }
+        // Also validate at commit, even if a previously valid plan is modified.
+        let mut plan = plan_import(&existing, &[full_acct("other", "BA", "id", 200)]);
+        plan[0].action = ImportAction::Replace;
+        plan[0].incoming = invalid;
+        let (after, summary) = apply_import_plan(&existing, &plan);
+        assert_eq!(after, existing);
+        assert_eq!(summary.skipped, 1);
     }
 
     #[test]

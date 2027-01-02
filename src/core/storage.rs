@@ -87,6 +87,41 @@ impl AppStorage {
         self.base_dir.join("accounts.dat")
     }
 
+    fn pending_path(&self) -> PathBuf {
+        self.base_dir.join("pending-enrollment.dat")
+    }
+
+    /// Write the newly issued seed before any verification or push requests.
+    /// Never replace a previous enrollment that still needs recovery.
+    pub(crate) fn stage_enrollment(&self, account: &Account) -> Result<()> {
+        fs::create_dir_all(&self.base_dir)?;
+        let plain = Zeroizing::new(serde_json::to_vec(account)?);
+        let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
+        temp.write_all(&dpapi::protect(&plain)?)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(self.pending_path())
+            .map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_enrollment(&self) -> Result<Option<Account>> {
+        let Some(raw) = read_optional(&self.pending_path())? else {
+            return Ok(None);
+        };
+        let account: Account = serde_json::from_slice(&dpapi::unprotect(&raw)?)?;
+        crate::core::auth_totp::decode_seed(&account.seed)?;
+        anyhow::ensure!(
+            account.riot_id_key().is_some(),
+            "Missing pending account ID"
+        );
+        Ok(Some(account))
+    }
+
+    pub(crate) fn clear_pending_enrollment(&self) -> Result<()> {
+        fs::remove_file(self.pending_path())?;
+        Ok(())
+    }
+
     pub fn fcm_credentials_path(&self) -> PathBuf {
         self.base_dir.join("fcm_credentials.dat")
     }
@@ -327,6 +362,29 @@ mod tests {
                 .unwrap()
                 .contains("local_style")
         );
+    }
+
+    #[test]
+    fn pending_enrollment_survives_restart_and_never_overwrites_another_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        let mut account = Account::new("pending", "JBSWY3DPEHPK3PXP");
+        account.puuid = Some("id".into());
+        storage.stage_enrollment(&account).unwrap();
+        assert!(
+            fs::read(storage.pending_path())
+                .unwrap()
+                .starts_with(dpapi::VAULT_MAGIC)
+        );
+        assert!(
+            storage
+                .stage_enrollment(&Account::new("other", "BA"))
+                .is_err()
+        );
+        let restarted = AppStorage::from_dir(dir.path().into());
+        assert_eq!(restarted.pending_enrollment().unwrap(), Some(account));
+        restarted.clear_pending_enrollment().unwrap();
+        assert!(restarted.pending_enrollment().unwrap().is_none());
     }
 
     #[test]
