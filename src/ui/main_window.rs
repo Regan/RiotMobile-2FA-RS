@@ -25,6 +25,8 @@ mod import;
 mod login;
 mod push;
 mod qr;
+#[cfg(test)]
+mod reorder_test;
 mod updates;
 mod view;
 mod window_state;
@@ -77,6 +79,7 @@ pub struct MainWindow {
     pub import_scroll_state: ScrollbarState,
     filter_query: String,
     hovered_account: Option<AccountId>,
+    dragging_account: Option<AccountKey>,
     pinned_accounts: HashSet<AccountId>,
     menu_account: Option<AccountId>,
 
@@ -157,6 +160,8 @@ impl MainWindow {
                 let q = val.to_string();
                 let _ = weak.update(cx, |this, cx| {
                     this.filter_query = q;
+                    this.menu_account = None;
+                    this.scroll_state.handle.set_offset(Default::default());
                     cx.notify();
                 });
             })
@@ -256,6 +261,7 @@ impl MainWindow {
             import_scroll_state: ScrollbarState::new(),
             filter_query: String::new(),
             hovered_account: None,
+            dragging_account: None,
             pinned_accounts: HashSet::new(),
             menu_account: None,
             fcm_status: FcmStatus::Connecting,
@@ -344,7 +350,7 @@ impl MainWindow {
                 let Some(account) = self
                     .accounts
                     .iter()
-                    .find(|a| a.puuid.as_deref() == Some(puuid))
+                    .find(|a| a.riot_id_key() == Some(puuid))
                     .cloned()
                 else {
                     tracing::warn!("Incoming push matched no stored account");

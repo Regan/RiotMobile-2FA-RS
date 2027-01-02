@@ -46,12 +46,14 @@ pub(crate) struct Snapshot {
 pub(crate) enum EditError {
     #[error("The account list changed. Review your selection and try again.")]
     Stale,
+    #[error("This account is already saved. Use Refresh Session on the existing card.")]
+    Duplicate,
     #[error("Could not save the account vault")]
     Save(#[from] anyhow::Error),
 }
 
 /// Parallel keys live here so the wire format and value equality of Account stay unchanged.
-/// Only removal shifts rows. Import can append or edit in place, never reorder.
+/// Reordering moves keys with their rows. Imports append or edit in place.
 pub struct Accounts<R = AccountVault> {
     repo: R,
     keys: Vec<AccountKey>,
@@ -83,7 +85,7 @@ impl<R: AccountRepository> Accounts<R> {
         self.keys[index]
     }
 
-    fn index_of(&self, key: AccountKey) -> Result<usize, EditError> {
+    pub(crate) fn index_of(&self, key: AccountKey) -> Result<usize, EditError> {
         self.keys
             .iter()
             .position(|k| *k == key)
@@ -109,7 +111,36 @@ impl<R: AccountRepository> Accounts<R> {
         })
     }
 
+    pub(crate) fn move_to(
+        &mut self,
+        source: AccountKey,
+        target: AccountKey,
+    ) -> Result<(), EditError> {
+        let from = self.index_of(source)?;
+        let to = self.index_of(target)?;
+        if from == to {
+            return Ok(());
+        }
+        let mut next = self.to_vec();
+        let moved = next.remove(from);
+        next.insert(to, moved);
+        self.repo.replace(next)?;
+        let key = self.keys.remove(from);
+        self.keys.insert(to, key);
+        self.generation += 1;
+        Ok(())
+    }
+
     pub(crate) fn add(&mut self, account: Account) -> Result<(), EditError> {
+        let seed = account.normalized_seed();
+        if self.iter().any(|a| {
+            a.normalized_seed() == seed
+                || account
+                    .riot_id_key()
+                    .is_some_and(|id| a.riot_id_key() == Some(id))
+        }) {
+            return Err(EditError::Duplicate);
+        }
         let mut next = self.to_vec();
         next.push(account);
         self.save(next)
@@ -201,6 +232,54 @@ mod tests {
             vec![Account::new("one", "A"), Account::new("two", "B")],
             false,
         ))
+    }
+
+    #[test]
+    fn reordering_preserves_pending_session_edits() {
+        let mut book = fixture();
+        let first = book.key(0);
+        let second = book.key(1);
+        let mut pending = book.snapshot(first).unwrap();
+        let generation = book.generation();
+        book.move_to(first, second).unwrap();
+        assert_eq!(book.key(0), second);
+        assert_eq!(book.key(1), first);
+        assert!(matches!(
+            book.import(generation, &[]),
+            Err(EditError::Stale)
+        ));
+        pending.account.access_token = Some("rotated".into());
+        book.update(pending).unwrap();
+        assert_eq!(book[1].name, "one");
+        assert!(book[0].access_token.is_none());
+        assert_eq!(book[1].access_token.as_deref(), Some("rotated"));
+    }
+
+    #[test]
+    fn failed_reorder_preserves_the_entire_vault() {
+        let mut book = fixture();
+        let before = book.to_vec();
+        let keys = book.keys.clone();
+        book.repo.1 = true;
+        assert!(book.move_to(keys[0], keys[1]).is_err());
+        assert_eq!(book.keys, keys);
+        assert_eq!(book.generation(), 0);
+        assert_eq!(&*book, before);
+    }
+
+    #[test]
+    fn enrollment_rechecks_seed_and_puuid_but_allows_reused_names() {
+        let mut book = fixture();
+        let mut a = Account::new("one", "C");
+        a.puuid = Some("id".into());
+        book.add(a.clone()).unwrap();
+        a.seed = "D".into();
+        assert!(matches!(book.add(a), Err(EditError::Duplicate)));
+        assert!(matches!(
+            book.add(Account::new("alt", " a-=")),
+            Err(EditError::Duplicate)
+        ));
+        assert_eq!(book.len(), 3);
     }
 
     #[test]

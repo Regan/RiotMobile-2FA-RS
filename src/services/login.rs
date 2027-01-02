@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
@@ -20,6 +21,10 @@ pub(crate) enum LoginError {
     #[error("Could not verify which account signed in. Your saved session was left unchanged.")]
     UnknownIdentity,
     #[error(
+        "This Riot account is already saved. Use Refresh Session (Login) on its card to keep the existing seed."
+    )]
+    Duplicate,
+    #[error(
         "You signed into {actual}, which does not match {expected}. Your saved session was left unchanged."
     )]
     Mismatch { expected: String, actual: String },
@@ -38,17 +43,27 @@ pub(crate) struct LoginResult {
     pub push: Result<(), PushError>,
 }
 
-fn check_identity(account: &Account, name: &str, id: Option<&str>) -> Result<(), LoginError> {
+fn check_identity(
+    account: Option<&Account>,
+    name: &str,
+    id: Option<&str>,
+    saved: &HashSet<String>,
+) -> Result<(), LoginError> {
     let actual = id
+        .map(str::trim)
         .filter(|id| !id.is_empty())
         .ok_or(LoginError::UnknownIdentity)?;
-    if let Some(expected) = account.puuid.as_deref().filter(|id| !id.is_empty())
-        && actual != expected
+    if let Some(account) = account
+        && let Some(expected) = account.riot_id_key()
     {
-        return Err(LoginError::Mismatch {
-            expected: account.name.clone(),
-            actual: name.into(),
-        });
+        if actual != expected {
+            return Err(LoginError::Mismatch {
+                expected: account.name.clone(),
+                actual: name.into(),
+            });
+        }
+    } else if saved.contains(actual) {
+        return Err(LoginError::Duplicate);
     }
     Ok(())
 }
@@ -58,6 +73,7 @@ pub(crate) async fn login(
     fcm: FcmServiceHandle,
     browser: Option<String>,
     target: Option<Snapshot>,
+    saved: HashSet<String>,
 ) -> Result<LoginResult, LoginError> {
     let session = capture_riot_login(
         browser.as_deref(),
@@ -81,11 +97,18 @@ pub(crate) async fn login(
         Err(_) => ("Unknown".into(), None),
     };
 
+    // Check before enabling MFA, including when binding a seed-only card.
+    check_identity(
+        target.as_ref().map(|s| &s.account),
+        &name,
+        id.as_deref(),
+        &saved,
+    )?;
+
     // A refresh never enables MFA or replaces the local seed. A failed lookup
     // cannot stand in for proof that this was the requested account.
     let (key, mut account) = match target {
         Some(Snapshot { key, mut account }) => {
-            check_identity(&account, &name, id.as_deref())?;
             if Account::is_generic_name(&account.name) && !Account::is_generic_name(&name) {
                 account.name = name;
             }
@@ -133,17 +156,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enrollment_and_binding_require_a_unique_verified_identity() {
+        let saved = HashSet::from(["known".into()]);
+        let mut manual = Account::new("same name", "A");
+        for target in [None, Some(&manual)] {
+            assert!(matches!(
+                check_identity(target, "same name", None, &saved),
+                Err(LoginError::UnknownIdentity)
+            ));
+            assert!(matches!(
+                check_identity(target, "other", Some("known"), &saved),
+                Err(LoginError::Duplicate)
+            ));
+            assert!(check_identity(target, "same name", Some("new"), &saved).is_ok());
+        }
+        manual.puuid = Some("known".into());
+        assert!(check_identity(Some(&manual), "other", Some("known"), &saved).is_ok());
+    }
+
+    #[test]
     fn failed_account_lookup_is_not_a_match() {
         let mut account = Account::new("expected", "A");
         account.puuid = Some("known".into());
         assert!(matches!(
-            check_identity(&account, "unknown", None),
+            check_identity(Some(&account), "unknown", None, &HashSet::new()),
             Err(LoginError::UnknownIdentity)
         ));
         assert!(matches!(
-            check_identity(&account, "other", Some("wrong")),
+            check_identity(Some(&account), "other", Some("wrong"), &HashSet::new()),
             Err(LoginError::Mismatch { .. })
         ));
-        assert!(check_identity(&account, "renamed", Some("known")).is_ok());
+        assert!(check_identity(Some(&account), "renamed", Some("known"), &HashSet::new()).is_ok());
     }
 }

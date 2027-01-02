@@ -118,8 +118,19 @@ impl AppStorage {
         };
         let plain = dpapi::unprotect(&raw)
             .with_context(|| format!("failed to decrypt vault {}", path.display()))?;
-        let accounts: Vec<Account> =
+        let mut accounts: Vec<Account> =
             serde_json::from_slice(&plain).context("failed to parse decrypted accounts vault")?;
+        // Fold the old display grouping into manual order without writing on startup.
+        if accounts.iter().any(|a| a.extra.contains_key("local_style")) {
+            accounts.sort_by_key(|a| {
+                !a.extra
+                    .get("local_style")
+                    .is_some_and(|style| style["favourite"] == true)
+            });
+            for account in &mut accounts {
+                account.extra.remove("local_style");
+            }
+        }
         Ok(accounts)
     }
 
@@ -287,6 +298,36 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tempfile::TempDir;
+
+    #[test]
+    fn former_favourites_become_freely_movable_in_manual_order() {
+        let dir = TempDir::new().unwrap();
+        let storage = AppStorage::from_dir(dir.path().into());
+        let old = br#"[
+            {"name":"one","seed":"A"},
+            {"name":"two","seed":"B","local_style":{"favourite":true,"alias":"Alt"}},
+            {"name":"three","seed":"C","local_style":{"favourite":true}}
+        ]"#;
+        let encrypted = dpapi::protect(old).unwrap();
+        fs::write(storage.accounts_path(), &encrypted).unwrap();
+        let mut book = crate::services::accounts::Accounts::new(storage.open_vault().unwrap());
+        assert_eq!(fs::read(storage.accounts_path()).unwrap(), encrypted);
+        assert_eq!(
+            book.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["two", "three", "one"]
+        );
+        book.move_to(book.key(2), book.key(0)).unwrap();
+        let saved = storage.load_accounts().unwrap();
+        assert_eq!(
+            saved.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("local_style")
+        );
+    }
 
     #[test]
     fn encrypted_accounts_atomic_round_trip() {

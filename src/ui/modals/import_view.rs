@@ -144,13 +144,13 @@ pub(super) fn render_import_modal(
                                 theme::btn_primary_border(),
                                 theme::accent(),
                             ),
-                            ImportMatchKind::ExactDuplicate { .. } => (
+                            ImportMatchKind::ExactDuplicate { .. } | ImportMatchKind::Blocked(_) => (
                                 "= Skip",
                                 theme::win_bg(),
                                 theme::border(),
                                 theme::muted(),
                             ),
-                            ImportMatchKind::PuuidConflict { .. } => (
+                            ImportMatchKind::PuuidConflict { .. } | ImportMatchKind::BatchConflict => (
                                 "⚠ Conflict",
                                 theme::warn_bg(),
                                 theme::warn_border(),

@@ -147,8 +147,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = AppStorage::from_dir(dir.path().into());
         let mut accounts = Accounts::new(store.open_vault().unwrap());
-        for name in ["one", "two"] {
-            let mut a = Account::new(name, "A");
+        for (name, seed) in [("one", "A"), ("two", "B")] {
+            let mut a = Account::new(name, seed);
             a.sso = Some(HashMap::from([("ssid".into(), "old".into())]));
             accounts.add(a).unwrap();
         }

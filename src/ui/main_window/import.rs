@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use super::{Account, ActiveModal, ImportTab, MainWindow, TextInput};
 use crate::core::auth_totp::{decode_seed, extract_seed, normalize_seed};
 use crate::core::legacy_import::{
-    ImportAction, default_legacy_dir, inspect_legacy_source, plan_import,
+    ImportAction, ImportMatchKind, default_legacy_dir, inspect_legacy_source, plan_import,
 };
 use crate::core::share::import_account;
 use crate::services::import::migrate;
@@ -17,6 +17,10 @@ impl MainWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.login_busy {
+            self.show_toast("Finish browser sign-in before importing accounts.", cx);
+            return;
+        }
         self.menu_account = None;
         let share_code_input = cx.new(|cx| TextInput::new("RIOT2FA1-...", cx).multiline(px(96.0)));
         let manual_name_input = cx.new(|cx| TextInput::new("GameName#TAG", cx));
@@ -186,13 +190,17 @@ impl MainWindow {
             }
             Ok(acct) => {
                 let plan = plan_import(&self.accounts, &[acct]);
-                // If it's a PUUID conflict, switch into the Legacy diff preview so the user explicitly chooses!
-                if plan.iter().any(|r| {
-                    matches!(
-                        r.kind,
-                        crate::core::legacy_import::ImportMatchKind::PuuidConflict { .. }
-                    )
-                }) {
+                if let Some(ImportMatchKind::Blocked(reason)) = plan.first().map(|row| &row.kind) {
+                    if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
+                        state.status_error = Some(reason.to_string());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if plan
+                    .iter()
+                    .any(|r| matches!(r.kind, ImportMatchKind::PuuidConflict { .. }))
+                {
                     if let Some(ActiveModal::Import(state)) = self.modal.as_mut() {
                         state.tab = ImportTab::Legacy;
                         state.source_path = Some(PathBuf::from("Share Code (Conflict)"));

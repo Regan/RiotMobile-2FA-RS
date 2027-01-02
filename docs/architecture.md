@@ -50,8 +50,10 @@ When another app takes focus, the [main window](../src/ui/main_window/window_sta
 | Identifier | Lifetime and purpose |
 | --- | --- |
 | `AccountId` | Identifies an account within the open vault. Replacing its seed assigns a new ID. The UI uses IDs for pinned codes. |
-| `AccountKey` | Pairs the ID with a revision. A change to an existing account with the same seed increments its revision. |
+| `AccountKey` | Pairs the ID with a revision. Session edits increment the revision. Reordering preserves it. |
 | Vault generation | Advances on a successful change to the list. Import previews record it because their plans refer to row positions. |
+
+The account cards and QR picker follow vault order. A move commits the new list before moving the corresponding in-memory key.
 
 For a background edit, take a `Snapshot` with the account and its key. Run the request on the copy, then return the result to GPUI. [`MainWindow::edit_accounts`](../src/ui/main_window/window_state.rs) routes the edit through `Accounts`, which rejects removed or revised keys. A stale import preview must be reviewed again. These IDs and revisions stay out of the vault and share codes.
 
@@ -61,7 +63,7 @@ For a background edit, take a `Snapshot` with the account and its key. Run the r
 
 ### Sign-in, QR, and push repair
 
-- [Login](../src/services/login.rs) distinguishes new enrollment from refreshing a saved account. Refresh requires a returned Riot account ID and checks it against the stored ID when present. It keeps the current seed.
+- [Login](../src/services/login.rs) distinguishes new enrollment from refreshing a saved account. Enrollment requires a verified Riot account ID absent from the vault before enabling MFA. Refresh requires a returned Riot account ID and checks it against the stored ID when present. It keeps the current seed.
 - [QR sign-in](../src/ui/main_window/qr.rs) uses a [scanner window](../src/ui/qr_scanner_window.rs) and either a preselected account or the account picker. The lookup saves any refreshed session before presenting the result. Confirmation checks the returned account key again before sending approval.
 - [Push repair](../src/services/push.rs) records session refresh and registration outcomes separately. A failed registration can still leave a valid refreshed session. Batch repair skips stale snapshots individually and saves the remaining changes together.
 
@@ -99,6 +101,8 @@ Storage tests use temporary directories and Windows DPAPI. Updater tests use a l
 
 ```powershell
 cargo test --locked --lib scrollbar_drag_and_filter_wheel -- --ignored
+cargo test --locked --lib account_menu_flips_at_bottom -- --ignored
+cargo test --locked --lib reorder_accounts_in_hidden_window -- --ignored
 cargo test --locked --bin RiotMobile-2FA-RS tray_startup_uses_compact_bounds -- --ignored
 ```
 

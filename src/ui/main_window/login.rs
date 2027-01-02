@@ -42,6 +42,10 @@ impl MainWindow {
             self.fcm.clone(),
             self.settings.custom_browser_path.clone(),
             target,
+            self.accounts
+                .iter()
+                .filter_map(|a| a.riot_id_key().map(str::to_owned))
+                .collect(),
         ));
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;

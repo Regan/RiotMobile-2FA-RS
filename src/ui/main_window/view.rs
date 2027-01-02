@@ -12,6 +12,27 @@ use crate::ui::{icons, theme};
 #[cfg(test)]
 mod menu_tests;
 
+struct DragLabel(String);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .shadow_lg()
+            .bg(theme::accent())
+            .text_color(theme::win_bg())
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(icons::drag_grip())
+            .child(div().max_w(px(210.0)).truncate().child(self.0.clone()))
+    }
+}
+
 impl Render for MainWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (push_label, push_color, push_hint) = match self.fcm_status {
@@ -29,15 +50,24 @@ impl Render for MainWindow {
             FcmStatus::Offline => ("Offline", theme::muted(), "Push offline. Codes still work."),
         };
 
-        let q_lower = self.filter_query.trim().to_ascii_lowercase();
+        if !cx.has_active_drag() {
+            self.dragging_account = None;
+        }
+        let drag_from = self
+            .dragging_account
+            .and_then(|key| self.accounts.index_of(key).ok());
+        let q_lower = self.filter_query.trim().to_lowercase();
         let card_elements: Vec<_> = self
             .accounts
             .iter()
             .enumerate()
             .filter(|(_, account)| {
-                q_lower.is_empty() || account.name.to_ascii_lowercase().contains(&q_lower)
+                q_lower.is_empty() || account.name.to_lowercase().contains(&q_lower)
             })
-            .map(|(index, _)| self.render_account_card(index, cx).into_any_element())
+            .map(|(index, _)| {
+                self.render_account_card(index, drag_from, cx)
+                    .into_any_element()
+            })
             .collect();
         let has_filtered = !card_elements.is_empty();
 
@@ -462,13 +492,20 @@ impl MainWindow {
         }
     }
 
-    fn render_account_card(&self, orig_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_account_card(
+        &self,
+        orig_idx: usize,
+        drag_from: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let acc = &self.accounts[orig_idx];
         let key = self.accounts.key(orig_idx);
         let id = key.id;
         let is_pinned = self.pinned_accounts.contains(&id);
-        let is_revealed =
-            is_pinned || (self.hovered_account == Some(id) && !self.scroll_state.is_dragging());
+        let is_revealed = is_pinned
+            || (drag_from.is_none()
+                && self.hovered_account == Some(id)
+                && !self.scroll_state.is_dragging());
         let menu_open = self.menu_account == Some(id);
 
         let has_push = acc.has_push_capability();
@@ -486,6 +523,12 @@ impl MainWindow {
                 theme::success(),
                 "This account supports push approvals and QR sign-in.",
             )
+        } else if has_qr {
+            (
+                "QR",
+                theme::success(),
+                "QR sign-in available. Refresh the session to set up push.",
+            )
         } else {
             (
                 "TOTP only",
@@ -494,6 +537,7 @@ impl MainWindow {
             )
         };
 
+        let can_drag = self.filter_query.trim().is_empty() && self.accounts.len() > 1;
         let formatted_code = if is_revealed {
             format_code_spaced(&self.cached_codes[orig_idx])
         } else {
@@ -513,6 +557,31 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .id(("account-card", orig_idx))
+            .flex_none()
+            .when_some(drag_from, |card, from| {
+                if from == orig_idx {
+                    return card.opacity(0.42).border_color(theme::accent());
+                }
+                // move_to inserts before an earlier row and after a later one.
+                // An inset stripe stays visible even at the scroll viewport edges.
+                let offset = if from > orig_idx { 5.0 } else { -5.0 };
+                card.drag_over::<AccountKey>(move |style, _, _, _| {
+                    style
+                        .bg(theme::btn_primary_bg())
+                        .border_color(theme::accent())
+                        .shadow(vec![
+                            gpui::BoxShadow::new(px(0.0), px(offset), theme::accent_hsla()).inset(),
+                        ])
+                })
+            })
+            .when(can_drag, |card| {
+                card.on_drop(cx.listener(move |this, source: &AccountKey, _, cx| {
+                    if this.modal.is_none() && this.filter_query.trim().is_empty() {
+                        this.edit_accounts(cx, |book| book.move_to(*source, key));
+                    }
+                }))
+            })
             // Top Row: Account Name + Capability + Direct QR Button + ⋮ Menu
             .child(
                 div()
@@ -520,6 +589,30 @@ impl MainWindow {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .when(can_drag, |row| {
+                        let label = acc.name.clone();
+                        let view = cx.weak_entity();
+                        row.child(
+                            icon_button(
+                                ("account-handle", orig_idx),
+                                "Drag onto another card to reorder",
+                            )
+                            .w(px(20.0))
+                            .h(px(32.0))
+                            .flex_none()
+                            .cursor_grab()
+                            .text_color(theme::subtext())
+                            .hover(|s| s.text_color(theme::accent()))
+                            .on_drag(key, move |&source, _, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.dragging_account = Some(source);
+                                    cx.notify();
+                                });
+                                cx.new(|_| DragLabel(label.clone()))
+                            })
+                            .child(icons::drag_grip()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -549,6 +642,7 @@ impl MainWindow {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(badge_color)
+                                            .truncate()
                                             .child(badge_text),
                                     ),
                             ),

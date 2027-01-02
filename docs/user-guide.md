@@ -33,6 +33,14 @@ $actual -eq $expected
 
 <br clear="right" />
 
+## Organize accounts
+
+Clear the search and drag the six-dot handle beside a name onto another card. The bright line shows where the card will land. The app saves the order and uses it in the QR account picker too.
+
+**Adding an existing account.** Browser enrollment stops if Riot cannot confirm the account ID or that ID is already saved. Use **Refresh Session (Login)** on the existing card. For a manual account without a saved Riot ID, use that same action to link its session. The app cannot identify it by name alone.
+
+Imports compare normalized seeds and Riot account IDs. Repeated seeds are skipped. A seed associated with conflicting IDs cannot be merged. Different seeds for one ID require review, including repeats in a single file. **Replace** changes the saved seed. **Keep both** creates another card.
+
 ## Daily use
 
 - **Search accounts** filters by name. Click outside the field to keep the filter or click **×** inside it to clear the search.

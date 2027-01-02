@@ -1,4 +1,4 @@
-use gpui::{PathBuilder, canvas, div, point, prelude::*, px};
+use gpui::{Bounds, PathBuilder, canvas, div, fill, point, prelude::*, px, size};
 
 use super::theme;
 
@@ -20,6 +20,26 @@ pub(super) fn close() -> impl IntoElement {
         },
     )
     .size(px(10.0))
+    .flex_none()
+}
+
+pub(super) fn drag_grip() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let color = window.text_style().color;
+            let diameter = px(3.0);
+            for y in [0.0, 5.0, 10.0] {
+                for x in [0.0, 5.0] {
+                    let origin = bounds.origin + point(px(x), px(y));
+                    let dot = Bounds::new(origin, size(diameter, diameter));
+                    window.paint_quad(fill(dot, color).corner_radii(diameter / 2.0));
+                }
+            }
+        },
+    )
+    .w(px(8.0))
+    .h(px(13.0))
     .flex_none()
 }
 

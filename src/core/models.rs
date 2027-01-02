@@ -22,6 +22,13 @@ pub struct Account {
 }
 
 impl Account {
+    pub fn riot_id_key(&self) -> Option<&str> {
+        self.puuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
     pub fn new(name: impl Into<String>, seed: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -46,7 +53,7 @@ impl Account {
     }
 
     pub fn has_push_capability(&self) -> bool {
-        self.puuid.as_deref().is_some_and(|s| !s.is_empty()) && self.has_sso()
+        self.riot_id_key().is_some() && self.has_sso()
     }
 
     pub fn has_qr_capability(&self) -> bool {

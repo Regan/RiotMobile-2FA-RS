@@ -102,14 +102,20 @@ pub enum ImportMatchKind {
     /// Neither normalized seed nor PUUID matches any existing entry.
     New,
     /// Same normalized seed and incoming entry brings no new or fresher data.
-    ExactDuplicate { existing_index: usize },
+    ExactDuplicate {
+        existing_index: usize,
+    },
     /// Same normalized seed and incoming entry adds missing metadata or fresher SSO.
     UpgradeMerge {
         existing_index: usize,
         reasons: Vec<String>,
     },
     /// Same PUUID but different TOTP seed (e.g., 2FA disabled & re-enabled).
-    PuuidConflict { existing_index: usize },
+    PuuidConflict {
+        existing_index: usize,
+    },
+    BatchConflict,
+    Blocked(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +140,8 @@ impl ImportAction {
 
     pub fn available_for(kind: &ImportMatchKind) -> &'static [ImportAction] {
         match kind {
+            ImportMatchKind::Blocked(_) => &[ImportAction::Skip],
+            ImportMatchKind::BatchConflict => &[ImportAction::Skip, ImportAction::KeepBoth],
             ImportMatchKind::New => &[ImportAction::Add, ImportAction::Skip],
             ImportMatchKind::ExactDuplicate { .. } => &[ImportAction::Skip],
             ImportMatchKind::UpgradeMerge { .. } => &[
@@ -160,6 +168,10 @@ pub struct ImportPlanRow {
 impl ImportPlanRow {
     pub fn summary_detail(&self) -> String {
         match &self.kind {
+            ImportMatchKind::Blocked(reason) => reason.to_string(),
+            ImportMatchKind::BatchConflict => {
+                "Riot account repeated in file with another seed".into()
+            }
             ImportMatchKind::New => {
                 if self.incoming.has_push_capability() {
                     "New · Push + QR session".to_string()
@@ -167,7 +179,7 @@ impl ImportPlanRow {
                     "New · TOTP only".to_string()
                 }
             }
-            ImportMatchKind::ExactDuplicate { .. } => "Identical seed & session".to_string(),
+            ImportMatchKind::ExactDuplicate { .. } => "Seed already saved".to_string(),
             ImportMatchKind::UpgradeMerge { reasons, .. } => reasons.join(" · "),
             ImportMatchKind::PuuidConflict { .. } => {
                 "Same Riot account (PUUID), different 2FA seed!".to_string()
@@ -219,21 +231,50 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
     let mut rows = Vec::with_capacity(incoming.len());
     let mut seen_incoming_seeds: HashSet<String> = HashSet::new();
 
+    let mut seen_ids = HashSet::new();
     for inc in incoming {
         let norm_seed = inc.normalized_seed();
         if norm_seed.is_empty() {
             continue;
         }
-        // Deduplicate within the incoming file itself
-        if !seen_incoming_seeds.insert(norm_seed.clone()) {
+        let seed_match = existing
+            .iter()
+            .position(|e| e.normalized_seed() == norm_seed);
+        let id = inc.riot_id_key();
+        let id_match = id.and_then(|id| existing.iter().position(|a| a.riot_id_key() == Some(id)));
+        let blocked = if !seen_incoming_seeds.insert(norm_seed) {
+            Some("Repeated seed in file")
+        } else if let Some(idx) = seed_match
+            && let Some(id) = id
+            && (existing[idx].riot_id_key().is_some_and(|saved| saved != id)
+                || (existing[idx].riot_id_key().is_none() && id_match.is_some()))
+        {
+            Some("Seed and Riot account IDs disagree")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            rows.push(ImportPlanRow {
+                incoming: inc.clone(),
+                kind: ImportMatchKind::Blocked(reason),
+                action: ImportAction::Skip,
+            });
+            continue;
+        }
+        if id.is_some_and(|id| !seen_ids.insert(id)) {
+            rows.push(ImportPlanRow {
+                incoming: inc.clone(),
+                kind: if seed_match.is_some() {
+                    ImportMatchKind::Blocked("Riot account and seed already present")
+                } else {
+                    ImportMatchKind::BatchConflict
+                },
+                action: ImportAction::Skip,
+            });
             continue;
         }
 
-        // 1. Check exact normalized seed match
-        if let Some(idx) = existing
-            .iter()
-            .position(|e| e.normalized_seed() == norm_seed)
-        {
+        if let Some(idx) = seed_match {
             let reasons = compute_upgrade_reasons(&existing[idx], inc);
             if reasons.is_empty() {
                 rows.push(ImportPlanRow {
@@ -257,11 +298,7 @@ pub fn plan_import(existing: &[Account], incoming: &[Account]) -> Vec<ImportPlan
         }
 
         // 2. Check PUUID match with different seed
-        if let Some(inc_puuid) = inc.puuid.as_deref().filter(|s| !s.is_empty())
-            && let Some(idx) = existing
-                .iter()
-                .position(|e| e.puuid.as_deref() == Some(inc_puuid))
-        {
+        if let Some(idx) = id_match {
             rows.push(ImportPlanRow {
                 incoming: inc.clone(),
                 kind: ImportMatchKind::PuuidConflict {
@@ -290,7 +327,7 @@ fn compute_upgrade_reasons(existing: &Account, incoming: &Account) -> Vec<String
     if Account::is_generic_name(&existing.name) && !Account::is_generic_name(&incoming.name) {
         reasons.push(format!("Sets name to {}", incoming.name));
     }
-    if existing.puuid.is_none() && incoming.puuid.is_some() {
+    if existing.riot_id_key().is_none() && incoming.riot_id_key().is_some() {
         reasons.push("Adds PUUID".to_string());
     }
     if !existing.has_sso() && incoming.has_sso() {
@@ -314,7 +351,7 @@ fn merge_account(target: &mut Account, incoming: &Account) {
     if Account::is_generic_name(&target.name) && !Account::is_generic_name(&incoming.name) {
         target.name = incoming.name.clone();
     }
-    if target.puuid.is_none() && incoming.puuid.is_some() {
+    if target.riot_id_key().is_none() && incoming.riot_id_key().is_some() {
         target.puuid = incoming.puuid.clone();
     }
 
@@ -354,6 +391,10 @@ pub fn apply_import_plan(
     let mut summary = ImportApplySummary::default();
 
     for row in plan {
+        if !ImportAction::available_for(&row.kind).contains(&row.action) {
+            summary.skipped += 1;
+            continue;
+        }
         match row.action {
             ImportAction::Skip => {
                 summary.skipped += 1;
@@ -383,7 +424,7 @@ pub fn apply_import_plan(
                     ImportMatchKind::UpgradeMerge { existing_index, .. }
                     | ImportMatchKind::PuuidConflict { existing_index }
                     | ImportMatchKind::ExactDuplicate { existing_index } => Some(existing_index),
-                    ImportMatchKind::New => None,
+                    _ => None,
                 };
                 if let Some(idx) = target_idx
                     && let Some(slot) = out.get_mut(idx)
@@ -417,6 +458,39 @@ mod tests {
             sso_expires: Some(exp),
             access_token: Some("tok".into()),
             extra: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn repeated_seeds_and_ids_in_one_file_are_reviewable_and_skipped_by_default() {
+        let incoming = [
+            full_acct("first", "AA", "id", 100),
+            full_acct("repeat", "a-a=", "id", 110),
+            full_acct("other", "BB", "id", 200),
+        ];
+        let mut plan = plan_import(&[], &incoming);
+        assert!(matches!(plan[1].kind, ImportMatchKind::Blocked(_)));
+        assert_eq!(plan[2].kind, ImportMatchKind::BatchConflict);
+        let (result, summary) = apply_import_plan(&[], &plan);
+        assert_eq!(result, incoming[..1]);
+        assert_eq!(summary.skipped, 2);
+        plan[2].action = ImportAction::KeepBoth;
+        assert_eq!(apply_import_plan(&[], &plan).0.len(), 2);
+    }
+
+    #[test]
+    fn conflicting_identity_cannot_merge_session_or_claim_another_card() {
+        let existing = [
+            full_acct("one", "AA", "id", 100),
+            Account::new("manual", "BB"),
+        ];
+        for inc in [
+            full_acct("bad", "AA", "other", 300),
+            full_acct("bad", "BB", "id", 300),
+        ] {
+            let plan = plan_import(&existing, &[inc]);
+            assert!(matches!(plan[0].kind, ImportMatchKind::Blocked(_)));
+            assert_eq!(apply_import_plan(&existing, &plan).0, existing);
         }
     }
 

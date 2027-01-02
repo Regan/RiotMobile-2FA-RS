@@ -31,6 +31,7 @@ impl MainWindow {
             }
             Err(error) => {
                 let (title, message) = match error {
+                    EditError::Duplicate => ("Already saved", error.to_string()),
                     EditError::Stale => ("Account changed", error.to_string()),
                     EditError::Save(_) => {
                         tracing::error!("Could not save account vault");

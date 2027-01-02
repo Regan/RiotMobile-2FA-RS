@@ -34,6 +34,8 @@ Click **Copy** to get a six-digit code without revealing it. Hover to peek, or c
 
 <a name="features"></a>
 
+Drag the six-dot handle to [reorder accounts](docs/user-guide.md#organize-accounts).
+
 ## What the status labels mean
 
 The **title bar** shows this PC’s push connection. **Push** means connected, **Syncing** means connecting or reconnecting, and **Offline** means disconnected. The app can still generate codes offline.
