@@ -40,6 +40,7 @@ actions!(
 );
 
 fn main() {
+    riot_mobile_2fa_rs::net::ensure_tls_provider();
     set_app_user_model_id(APP_USER_MODEL_ID);
     wait_for_parent_exit_from_args();
     cleanup_old_binaries();

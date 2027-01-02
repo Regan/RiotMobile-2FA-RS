@@ -5,10 +5,10 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use p256::SecretKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::EncodePrivateKey;
 use prost::Message;
-use rand::RngCore;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -42,6 +42,7 @@ const SDK_VERSION: &str = "w:0.6.6";
 pub const CHROME_VERSION: &str = "94.0.4606.51";
 
 fn build_gcm_http_client() -> Result<reqwest::Client> {
+    crate::net::ensure_tls_provider();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
@@ -49,6 +50,7 @@ fn build_gcm_http_client() -> Result<reqwest::Client> {
 }
 
 fn build_firebase_http_client() -> Result<reqwest::Client> {
+    crate::net::ensure_tls_provider();
     let mut default_headers = HeaderMap::new();
     default_headers.insert(
         "X-Android-Package",
@@ -150,15 +152,14 @@ async fn register_fresh(
 }
 
 fn generate_keys() -> Result<FcmKeys> {
-    let mut rng = rand::thread_rng();
-    let sk = SecretKey::random(&mut rng);
-    let pk_bytes = sk.public_key().to_encoded_point(false);
+    let sk = SecretKey::generate();
+    let pk_bytes = sk.public_key().to_sec1_point(false);
     let pkcs8_der = sk
         .to_pkcs8_der()
         .map_err(|e| anyhow!("PKCS#8 encode failed: {e}"))?;
 
     let mut secret = [0u8; 16];
-    rng.fill_bytes(&mut secret);
+    rand::fill(&mut secret);
 
     Ok(FcmKeys {
         public: URL_SAFE.encode(pk_bytes.as_bytes()),
@@ -307,7 +308,7 @@ async fn gcm_register(
 
 async fn fcm_install(client: &reqwest::Client) -> Result<FcmInstallation> {
     let mut fid = [0u8; 17];
-    rand::thread_rng().fill_bytes(&mut fid);
+    rand::fill(&mut fid);
     // Replace top 4 bits with FID header 0b0111
     fid[0] = 0b0111_0000 | (fid[0] & 0b0000_1111);
     let fid64 = STANDARD.encode(fid);

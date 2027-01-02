@@ -96,6 +96,7 @@ async fn check_for_update_at_mode(
     current_version: &str,
     is_installed: bool,
 ) -> Result<Option<UpdateInfo>> {
+    crate::net::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .user_agent("RiotMobile-2FA-RS-Updater")
@@ -228,6 +229,7 @@ async fn download_update_inner(
         .as_deref()
         .is_some_and(|n| n.to_ascii_lowercase().ends_with("-setup.exe"));
 
+    crate::net::ensure_tls_provider();
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .user_agent("RiotMobile-2FA-RS-Updater");

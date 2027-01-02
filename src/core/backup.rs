@@ -10,7 +10,6 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -179,9 +178,8 @@ fn export_encrypted_backup_with_kdf(
 
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
-    let mut rng = rand::thread_rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce_bytes);
+    rand::fill(&mut salt);
+    rand::fill(&mut nonce_bytes);
 
     let key = derive_key(passphrase, &salt, m_kib, t, p)?;
     let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| BackupError::EncryptFailed)?;
@@ -202,9 +200,10 @@ fn export_encrypted_backup_with_kdf(
     };
 
     let aad = canonical_aad(&envelope);
+    let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            &nonce,
             Payload {
                 msg: &plaintext[..],
                 aad: &aad,
@@ -293,10 +292,11 @@ pub fn decrypt_encrypted_backup(raw: &[u8], passphrase: &str) -> Result<Vec<Acco
     )?;
     let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| BackupError::DecryptFailed)?;
     let aad = canonical_aad(&envelope);
+    let nonce = Nonce::try_from(nonce_bytes.as_slice()).map_err(|_| BackupError::InvalidFormat)?;
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &nonce,
                 Payload {
                     msg: &ciphertext,
                     aad: &aad,

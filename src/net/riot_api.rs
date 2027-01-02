@@ -44,6 +44,7 @@ pub struct RiotApiClient {
 
 impl RiotApiClient {
     pub fn new() -> Result<Self> {
+        crate::net::ensure_tls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()

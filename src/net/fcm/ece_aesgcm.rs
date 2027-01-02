@@ -8,7 +8,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
 use p256::ecdh::diffie_hellman;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::DecodePrivateKey;
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
@@ -109,9 +109,9 @@ pub fn decrypt_aesgcm(
         }
     })?;
 
-    let receiver_pub_point = receiver_sk.public_key().to_encoded_point(false);
+    let receiver_pub_point = receiver_sk.public_key().to_sec1_point(false);
     let receiver_pub_bytes = receiver_pub_point.as_bytes();
-    let sender_pub_point = sender_pk.to_encoded_point(false);
+    let sender_pub_point = sender_pk.to_sec1_point(false);
     let sender_pub_norm = sender_pub_point.as_bytes();
 
     let (cek, base_nonce) = derive_aesgcm_keys(
@@ -132,9 +132,9 @@ pub fn decrypt_aesgcm(
             return Err(EceError::DecryptFailed);
         }
         let nonce_bytes = xor_nonce(&base_nonce, seq as u64);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let decrypted = cipher
-            .decrypt(nonce, chunk)
+            .decrypt(&nonce, chunk)
             .map_err(|_| EceError::DecryptFailed)?;
 
         if decrypted.len() < 2 {
@@ -215,8 +215,8 @@ fn xor_nonce(base: &[u8; 12], seq: u64) -> [u8; 12] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::Generate;
     use p256::pkcs8::EncodePrivateKey;
-    use rand::RngCore;
 
     fn encrypt_aesgcm_for_test(
         sender_sk: &SecretKey,
@@ -225,8 +225,8 @@ mod tests {
         salt: &[u8; 16],
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let receiver_pub = receiver_pk.to_encoded_point(false);
-        let sender_pub = sender_sk.public_key().to_encoded_point(false);
+        let receiver_pub = receiver_pk.to_sec1_point(false);
+        let sender_pub = sender_sk.public_key().to_sec1_point(false);
         let (cek, base_nonce) = derive_aesgcm_keys(
             sender_sk,
             receiver_pk,
@@ -240,19 +240,18 @@ mod tests {
         let mut record = Vec::with_capacity(2 + plaintext.len());
         record.extend_from_slice(&0u16.to_be_bytes());
         record.extend_from_slice(plaintext);
-        let nonce = Nonce::from_slice(&base_nonce[..]);
-        cipher.encrypt(nonce, record.as_ref()).unwrap()
+        let nonce = Nonce::from(*base_nonce);
+        cipher.encrypt(&nonce, record.as_ref()).unwrap()
     }
 
     #[test]
     fn aesgcm_roundtrip_and_multi_param_headers() {
-        let mut rng = rand::thread_rng();
-        let receiver_sk = SecretKey::random(&mut rng);
-        let sender_sk = SecretKey::random(&mut rng);
+        let receiver_sk = SecretKey::generate();
+        let sender_sk = SecretKey::generate();
         let mut auth_secret = [0u8; 16];
         let mut salt = [0u8; 16];
-        rng.fill_bytes(&mut auth_secret);
-        rng.fill_bytes(&mut salt);
+        rand::fill(&mut auth_secret);
+        rand::fill(&mut salt);
 
         let payload = br#"{"suuid":"abc-123","cluster":"na","puuid":"p-1"}"#;
         let raw = encrypt_aesgcm_for_test(
@@ -265,8 +264,7 @@ mod tests {
 
         let priv_b64 = URL_SAFE_NO_PAD.encode(receiver_sk.to_pkcs8_der().unwrap().as_bytes());
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth_secret);
-        let dh_b64 =
-            URL_SAFE_NO_PAD.encode(sender_sk.public_key().to_encoded_point(false).as_bytes());
+        let dh_b64 = URL_SAFE_NO_PAD.encode(sender_sk.public_key().to_sec1_point(false).as_bytes());
         let salt_b64 = URL_SAFE_NO_PAD.encode(salt);
 
         // Test all real-world header variations (including issue #14 multi-param headers)
@@ -290,8 +288,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_ec_key_gracefully() {
-        let mut rng = rand::thread_rng();
-        let receiver_sk = SecretKey::random(&mut rng);
+        let receiver_sk = SecretKey::generate();
         let priv_b64 = URL_SAFE_NO_PAD.encode(receiver_sk.to_pkcs8_der().unwrap().as_bytes());
         let auth_b64 = URL_SAFE_NO_PAD.encode([1u8; 16]);
         let salt_b64 = URL_SAFE_NO_PAD.encode([2u8; 16]);
